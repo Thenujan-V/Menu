@@ -62,6 +62,15 @@ public class GlobalExceptionHandler {
         return new ResponseEntity<>(pd, HttpStatus.BAD_REQUEST);
     }
 
+    @ExceptionHandler(org.springframework.orm.ObjectOptimisticLockingFailureException.class)
+    public ResponseEntity<ProblemDetail> handleOptimisticLock(
+            org.springframework.orm.ObjectOptimisticLockingFailureException ex, HttpServletRequest req) {
+        ProblemDetail pd = problem(HttpStatus.CONFLICT, ErrorCode.CONCURRENT_UPDATE,
+                "Concurrent modification detected; retry", req);
+        log.info("optimistic-lock path={} err={}", req.getRequestURI(), ex.getMessage());
+        return new ResponseEntity<>(pd, HttpStatus.CONFLICT);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ProblemDetail> handleAny(Exception ex, HttpServletRequest req) {
         log.error("unhandled exception path={}", req.getRequestURI(), ex);

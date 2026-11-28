@@ -23,6 +23,16 @@ spring:
 app:
   security:
     oauth2-enabled: false
+  keycloak:
+    enabled: false
+    server-url: http://localhost
+    realm: qrmenu
+    client-id: test
+    client-secret: test
+    timeout-seconds: 2
+  registration:
+    requires-approval: false
+    send-verify-email: false
   outbox:
     enabled: false
     poll-interval-ms: 100000

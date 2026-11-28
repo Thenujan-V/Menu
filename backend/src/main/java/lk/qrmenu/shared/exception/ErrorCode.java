@@ -21,4 +21,14 @@ public final class ErrorCode {
     public static final String UPSTREAM_UNAVAILABLE    = "UPSTREAM_UNAVAILABLE";
     public static final String STORAGE_KEY_INVALID     = "STORAGE_KEY_INVALID";
     public static final String INTERNAL_ERROR          = "INTERNAL_ERROR";
+
+    // Phase 2: auth, registration, staff
+    public static final String EMAIL_TAKEN             = "EMAIL_TAKEN";
+    public static final String SLUG_TAKEN              = "SLUG_TAKEN";
+    public static final String REGISTRATION_FAILED     = "REGISTRATION_FAILED";
+    public static final String EMAIL_NOT_VERIFIED      = "EMAIL_NOT_VERIFIED";
+    public static final String CONCURRENT_UPDATE       = "CONCURRENT_UPDATE";
+    public static final String LAST_OWNER              = "LAST_OWNER";
+    public static final String ROLE_ESCALATION         = "ROLE_ESCALATION";
+    public static final String CUSTOMER_TOKEN_ON_STAFF = "CUSTOMER_TOKEN_ON_STAFF";
 }

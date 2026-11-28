@@ -86,6 +86,18 @@ app:
   security:
     oauth2-enabled: false            # Phase 2 flips this to true
 
+  keycloak:
+    server-url: ${KEYCLOAK_URL:http://localhost:8080}
+    realm: ${KEYCLOAK_REALM:qrmenu}
+    client-id: ${KEYCLOAK_ADMIN_CLIENT_ID:qrmenu-backend}
+    client-secret: ${KEYCLOAK_ADMIN_CLIENT_SECRET:change-me}
+    enabled: ${KEYCLOAK_ENABLED:false}   # Phase 2 dev default: use NoopIdentityProviderClient
+    timeout-seconds: 5
+
+  registration:
+    requires-approval: ${REGISTRATION_REQUIRES_APPROVAL:false}   # D-11
+    send-verify-email: ${REGISTRATION_SEND_VERIFY_EMAIL:true}
+
   storage:
     provider: ${STORAGE_PROVIDER:LOCAL}
     signature-secret: ${STORAGE_SIGNATURE_SECRET:change-me-local-dev-only-signature-secret}

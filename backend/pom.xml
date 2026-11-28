@@ -178,6 +178,16 @@
             <artifactId>spring-boot-resttestclient</artifactId>
             <scope>test</scope>
         </dependency>
+        <!--
+          Boot 4.1 split @AutoConfigureMockMvc out of spring-boot-test-autoconfigure into the
+          new spring-boot-webmvc-test artifact. Needed by Phase 2 web-slice tests
+          (BUG-003). Version is managed by the Boot BOM.
+        -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-webmvc-test</artifactId>
+            <scope>test</scope>
+        </dependency>
         <dependency>
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-test</artifactId>

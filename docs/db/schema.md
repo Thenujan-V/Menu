@@ -1496,3 +1496,41 @@ Default transaction isolation: **REPEATABLE READ** (InnoDB default). We rely on 
 ## 23. New questions
 
 None raised in this pass. Every entity in SRS §8.1 and every cross-cutting table from the architecture is covered. `AddonGroup` is deliberately merged into `food_addon` (grouping is UI-only in the MVP) — raised here as a note, not as a blocking question.
+
+---
+
+## 24. Phase 2 migration notes (reconciliation with V4–V6)
+
+The Phase 0 draft above (§5, §6.1, §7.1) sketched `app_user`, `restaurant_user`, `restaurant` in the singular, with `keycloak_subject BINARY(16)`, `display_name`, and a richer column set. Phase 2 (feature 02-auth-tenancy, migrations V4–V6) deliberately lands a **minimal, plural-named** shape that is binding going forward. Where this section and the earlier sketch disagree, **this section wins**.
+
+### 24.1 Name reconciliation
+| Phase 0 draft name | Phase 2 binding name (V4–V6) | Notes |
+|---|---|---|
+| `app_user` | `users` | CLAUDE.md §Conventions and schema.md §1.7 both require snake_case plural. "users" is reserved-word-safe in MySQL (not reserved). |
+| `restaurant` | `restaurants` | Same reason. All later FKs reference `restaurants(id)`. |
+| `restaurant_user` | `restaurant_users` | Same reason. |
+
+### 24.2 Column reconciliation on `users` (V4)
+| Draft | Binding (V4) | Why |
+|---|---|---|
+| `keycloak_subject BINARY(16)` | `keycloak_sub VARCHAR(64) NOT NULL UNIQUE` | Feature spec names it `keycloak_sub`. Keycloak `sub` is a 36-char UUID string; VARCHAR keeps joins readable in dumps and avoids a packing helper. UNIQUE enables O(log n) JWT→user lookup (hit on every authenticated request). |
+| `display_name VARCHAR(120) NOT NULL` | `name VARCHAR(160) NULL` | Feature spec uses `name`. Nullable because Keycloak may create a user before first/last name is captured (invite flow). |
+| `platform_admin TINYINT(1)` | *(deferred)* | PLATFORM_ADMIN is a Keycloak **realm role** (D-02, feature 02). Reading it from the JWT per request is authoritative; mirroring it in the DB is a Phase 13 optimisation, not a Phase 2 need. |
+| `phone`, `last_login_at` | *(deferred)* | Not required by AC1–AC9. Added when a feature needs them. |
+| `version INT` | `version BIGINT` | Task spec — harmless widening; fits JPA Long. |
+| `status` ACTIVE\|DISABLED | *(unchanged)* | Backed by a `CHECK` constraint. Mirrors Keycloak `enabled`. |
+
+### 24.3 Column reconciliation on `restaurants` (V5)
+Phase 2 ships only the columns needed for registration + tenant scoping + status gating. The rest of §7.1 (currency, language, logo/cover storage, tax/service-charge, max_parties_per_table, allow_orders_when_closed, published, description, address, phone, email) is scheduled for **Phase 3 (feature 03-restaurant-profile)**, which will add them with sensible defaults in a single ALTER TABLE migration. Backend-engineer: do not map those columns on the Phase-2 `Restaurant` entity.
+
+Status enum in V5 is `PENDING_VERIFICATION | PENDING_APPROVAL | ACTIVE | SUSPENDED` (per feature 02 §Data + D-11). `PENDING_EMAIL_VERIFICATION` from the draft is renamed to the shorter `PENDING_VERIFICATION`. `DEACTIVATED` from the draft is omitted until the platform-admin phase actually needs it (a CHECK-constraint widening migration will add it when wired up).
+
+### 24.4 Column reconciliation on `restaurant_users` (V6)
+- Role enum unchanged: `OWNER | MANAGER | CASHIER | KITCHEN` (D-12).
+- Status enum is Phase-2 minimal: `ACTIVE | INACTIVE`. `INVITED` (and the invite_token_hash / invited_at / accepted_at columns in the draft) is **deferred** to the Phase 3+ staff-invite flow (AU-06). The owner membership created by AU-01 goes straight to ACTIVE after the Keycloak user is created.
+- Indexes: `UNIQUE(restaurant_id, user_id)` for membership uniqueness, `(user_id)` for `GET /api/me`, `(restaurant_id, status)` for the staff list filter. No `(restaurant_id, role, status)` index yet — role filtering happens in-memory over a bounded staff list; revisit if staff count per restaurant grows beyond a few hundred.
+
+### 24.5 Open items visible to later phases
+- When Phase 3 lands the richer `restaurants` columns, it must preserve the current CHECK constraint names or drop/recreate them explicitly. The Phase-3 migration owner is the db-engineer.
+- When Phase 3 adds the invite flow, extend `restaurant_users.status` CHECK to include `INVITED` and add the `invite_token_hash`, `invited_by_user_id`, `invited_at`, `accepted_at` columns from §6.1.
+- `audit_log.actor_user_id` (V1) currently has no FK to `users(id)` — V1 was written before `users` existed. Adding the FK is safe to do in a Phase 3 migration; left for later to keep Phase 2 strictly additive.
