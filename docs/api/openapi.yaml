@@ -1,0 +1,3700 @@
+openapi: 3.1.0
+info:
+  title: QR Menu SaaS API
+  version: 0.1.0-phase-0
+  description: |
+    Multi-tenant QR menu & ordering SaaS. Contract for Phase 0.
+
+    Companions:
+      - Architecture: `docs/architecture.md` (filter chains, tenancy D-22/D-15, outbox D-18, caching, error catalog).
+      - Binding decisions: `docs/decisions.md` (D-01 .. D-24).
+      - Database schema: `docs/db/schema.md`.
+
+    Conventions:
+      - Staff APIs live under `/api/**` and use `keycloakJwt`; they require the `X-Restaurant-Id`
+        header (D-15) except for platform-admin and `/api/me`.
+      - Customer APIs live under `/api/public/**` and use `customerSession` (opaque token, D-04) in
+        the `X-Customer-Session` header or the `qr_cs` cookie. The server-selected tenant comes
+        from the QR token / customer session / slug — never from a body field (rule in CLAUDE.md,
+        D-22). Public endpoints are rate-limited (headers `X-RateLimit-Limit`, `X-RateLimit-Remaining`,
+        `X-RateLimit-Reset`).
+      - Errors use RFC 9457 `application/problem+json` with a stable `code` string.
+      - Money is a JSON number with `multipleOf: 0.01` (`DECIMAL(12,2)`).
+      - Timestamps are UTC ISO-8601 (`date-time`).
+      - Public IDs are opaque ULIDs (26 chars, Crockford-base32).
+      - `Idempotency-Key` is REQUIRED on `POST /api/public/orders` and recommended on staff state
+        transitions (rule 3).
+    Auth endpoints adjustment vs SRS §11:
+      - Only `POST /api/auth/register` and `GET /api/me` live in the backend. Login, logout,
+        verify-email, forgot/reset-password are handled by Keycloak (D-20).
+    QR URL adjustment vs SRS §11:
+      - Public QR carries only the opaque table token (`POST /api/public/qr/{token}/scan`, D-06).
+        The `{slug}` is used for the branded menu URL only.
+  contact:
+    name: QR Menu SaaS - Architect
+  license:
+    name: Proprietary
+
+servers:
+  - url: http://localhost:8080
+    description: Local development (docker-compose)
+
+tags:
+  - name: Auth
+    description: Backend auth endpoints (D-20). Login/logout/password flows are on Keycloak.
+  - name: Tenant
+    description: Membership resolution and `X-Restaurant-Id` selection (D-15).
+  - name: Restaurant
+    description: Restaurant profile, branding, slug, opening hours, tax/service config (D-08, D-24).
+  - name: Menu
+    description: Categories, food items, variants, add-ons, allergens, images, availability (ME-01..19).
+  - name: Table
+    description: Tables and QR codes (QR-01..09).
+  - name: DiningSession
+    description: Staff view of parties (D-05) and session closure (D-23).
+  - name: Cart
+    description: Customer-session server-side cart (D-21).
+  - name: Order
+    description: Order submission, state machine (D-07), lifecycle, queries.
+  - name: Payment
+    description: Session-level payment records and bill (D-09).
+  - name: Review
+    description: Dish reviews, moderation, reporting (D-10, RV-01..13).
+  - name: Notification
+    description: In-app notifications and WebSocket helpers (NT-01..07).
+  - name: Subscription
+    description: Menu + Ordering subscriptions per restaurant (D-13).
+  - name: Analytics
+    description: Restaurant analytics (AN-01..09, D-24).
+  - name: PlatformAdmin
+    description: Super-admin operations (SA-01..12).
+  - name: PublicMenu
+    description: Customer-facing menu browse endpoints (CU-01..15).
+  - name: PublicQR
+    description: QR scan and party join/create (D-05).
+  - name: PublicOrder
+    description: Customer order submission and tracking (OR-01..15).
+  - name: PublicReview
+    description: Customer review submission (D-10).
+  - name: Health
+    description: Actuator health and readiness.
+  - name: Media
+    description: Signed media delivery (LOCAL provider only — D-17).
+
+security: []
+
+paths:
+  # ----- Auth -----
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      operationId: registerRestaurant
+      summary: Register an owner + a new restaurant (D-20)
+      description: |
+        Creates the Keycloak user (with VERIFY_EMAIL action), the `Restaurant`,
+        the owner `RestaurantUser`, and starts a 30-day trial of both Menu and
+        Ordering subscriptions (D-13). Keycloak user creation is compensated
+        if the DB transaction fails (architecture §7.5).
+      x-requirements: [AU-01, AU-03, AU-04, SA-05]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRequest" }
+      responses:
+        "201":
+          description: Registration accepted, email verification pending
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RegisterResponse" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "409":
+          description: Email or slug already in use
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "503": { $ref: "#/components/responses/UpstreamUnavailable" }
+
+  /api/auth/verify-email/resend:
+    post:
+      tags: [Auth]
+      operationId: resendVerifyEmail
+      summary: Re-trigger Keycloak VERIFY_EMAIL action
+      x-requirements: [AU-03]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        "202":
+          description: If the account exists, an email has been sent (no enumeration)
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/me:
+    get:
+      tags: [Auth]
+      operationId: getMe
+      summary: Current user profile + memberships
+      description: Returns Keycloak subject info plus `RestaurantUser` memberships (D-15).
+      x-requirements: [AU-05, AU-06]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Current user
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Me" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  # ----- Tenant / Staff management -----
+  /api/staff:
+    get:
+      tags: [Tenant]
+      operationId: listStaff
+      summary: List staff of the active restaurant (AU-06)
+      x-requirements: [AU-06, AU-07]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+        - $ref: "#/components/parameters/Sort"
+        - name: role
+          in: query
+          schema: { $ref: "#/components/schemas/RestaurantRole" }
+        - name: status
+          in: query
+          schema: { type: string, enum: [ACTIVE, DISABLED, INVITED] }
+      responses:
+        "200":
+          description: Staff page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StaffPage" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [Tenant]
+      operationId: inviteStaff
+      summary: Invite a new staff member (OWNER/MANAGER)
+      x-requirements: [AU-06, AU-07]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffInviteRequest" }
+      responses:
+        "201":
+          description: Staff created / invited
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Staff" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: Email already in membership
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/staff/{staffId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: staffId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    get:
+      tags: [Tenant]
+      operationId: getStaff
+      summary: Get a staff member
+      x-requirements: [AU-06]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Staff
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Staff" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Tenant]
+      operationId: updateStaff
+      summary: Update staff role or status (OWNER/MANAGER)
+      x-requirements: [AU-07]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/StaffUpdateRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Staff" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/OptimisticLock" }
+    delete:
+      tags: [Tenant]
+      operationId: deactivateStaff
+      summary: Deactivate staff (OWNER/MANAGER)
+      x-requirements: [AU-07]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204":
+          description: Deactivated
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ----- Restaurant profile -----
+  /api/restaurant:
+    get:
+      tags: [Restaurant]
+      operationId: getMyRestaurant
+      summary: Get the active restaurant profile
+      x-requirements: [RE-01, RE-02, RE-03, RE-05, RE-06, RE-07, RE-08, RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Restaurant
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+    patch:
+      tags: [Restaurant]
+      operationId: updateRestaurant
+      summary: Update restaurant profile fields
+      x-requirements: [RE-02, RE-03, RE-05, RE-06, RE-07, RE-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RestaurantUpdateRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "409": { $ref: "#/components/responses/OptimisticLock" }
+
+  /api/restaurant/settings:
+    get:
+      tags: [Restaurant]
+      operationId: getRestaurantSettings
+      summary: Tax, service charge, max parties, timezone, allow-orders-when-closed (D-08, D-24)
+      x-requirements: [RE-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Settings
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantSettings" }
+    put:
+      tags: [Restaurant]
+      operationId: updateRestaurantSettings
+      summary: Update settings (audited, D-08)
+      x-requirements: [RE-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RestaurantSettings" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantSettings" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/restaurant/slug:
+    put:
+      tags: [Restaurant]
+      operationId: changeSlug
+      summary: Change the public slug (old slug added to history, D-06, RE-09)
+      x-requirements: [RE-09]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slug]
+              properties:
+                slug: { type: string, minLength: 3, maxLength: 64, pattern: "^[a-z0-9-]+$" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+        "409":
+          description: Slug taken
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/restaurant/publish:
+    post:
+      tags: [Restaurant]
+      operationId: publishRestaurant
+      summary: Publish the restaurant (RE-10)
+      x-requirements: [RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Published
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+
+  /api/restaurant/unpublish:
+    post:
+      tags: [Restaurant]
+      operationId: unpublishRestaurant
+      summary: Unpublish the restaurant (RE-10)
+      x-requirements: [RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Unpublished
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+
+  /api/restaurant/opening-hours:
+    get:
+      tags: [Restaurant]
+      operationId: listOpeningHours
+      summary: List opening-hour rows
+      x-requirements: [RE-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Hours
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/OpeningHour" }
+    put:
+      tags: [Restaurant]
+      operationId: replaceOpeningHours
+      summary: Replace opening hours
+      x-requirements: [RE-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: array
+              items: { $ref: "#/components/schemas/OpeningHour" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/OpeningHour" }
+
+  /api/restaurant/images:
+    post:
+      tags: [Restaurant]
+      operationId: uploadRestaurantImage
+      summary: Upload a logo or cover image (D-17, rule 9)
+      x-requirements: [RE-02, RE-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: kind
+          in: query
+          required: true
+          schema: { type: string, enum: [LOGO, COVER] }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: JPEG/PNG/WEBP, max 5 MB
+      responses:
+        "201":
+          description: Uploaded, snapshot updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Image" }
+        "413": { $ref: "#/components/responses/UploadRejected" }
+        "415": { $ref: "#/components/responses/UploadRejected" }
+
+  /api/restaurant/images/{kind}:
+    delete:
+      tags: [Restaurant]
+      operationId: deleteRestaurantImage
+      summary: Remove logo/cover
+      x-requirements: [RE-02, RE-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: kind
+          in: path
+          required: true
+          schema: { type: string, enum: [LOGO, COVER] }
+      responses:
+        "204": { description: Deleted }
+
+  # ----- Menu management -----
+  /api/menu/categories:
+    get:
+      tags: [Menu]
+      operationId: listCategories
+      summary: List categories (ME-01..04)
+      x-requirements: [ME-01, ME-03, ME-04]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: includeArchived
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Categories
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/MenuCategory" }
+    post:
+      tags: [Menu]
+      operationId: createCategory
+      summary: Create a category
+      x-requirements: [ME-01, ME-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MenuCategoryCreateRequest" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MenuCategory" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "409":
+          description: Duplicate name
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/menu/categories/{categoryId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: categoryId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    patch:
+      tags: [Menu]
+      operationId: updateCategory
+      x-requirements: [ME-03, ME-04]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/MenuCategoryUpdateRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/MenuCategory" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/OptimisticLock" }
+    delete:
+      tags: [Menu]
+      operationId: archiveCategory
+      summary: Archive (soft-delete) a category
+      x-requirements: [ME-03]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204": { description: Archived }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/menu/items:
+    get:
+      tags: [Menu]
+      operationId: listFoodItems
+      x-requirements: [ME-05, ME-07, ME-15, ME-16, ME-17]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+        - $ref: "#/components/parameters/Sort"
+        - name: categoryId
+          in: query
+          schema: { type: string, format: ulid }
+        - name: available
+          in: query
+          schema: { type: boolean }
+        - name: q
+          in: query
+          description: Name search
+          schema: { type: string }
+        - name: includeArchived
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: Items page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FoodItemPage" }
+    post:
+      tags: [Menu]
+      operationId: createFoodItem
+      x-requirements: [ME-05, ME-07, ME-10, ME-11, ME-13, ME-14, ME-18]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FoodItemCreateRequest" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FoodItem" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403":
+          description: Subscription limit reached (max_food_items)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/menu/items/{itemId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: itemId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    get:
+      tags: [Menu]
+      operationId: getFoodItem
+      x-requirements: [ME-05]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Item
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FoodItem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Menu]
+      operationId: updateFoodItem
+      x-requirements: [ME-05, ME-15, ME-16, ME-17]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FoodItemUpdateRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FoodItem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/OptimisticLock" }
+    delete:
+      tags: [Menu]
+      operationId: archiveFoodItem
+      x-requirements: [ME-05]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204": { description: Archived }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/menu/items/{itemId}/availability:
+    put:
+      tags: [Menu]
+      operationId: setFoodItemAvailability
+      x-requirements: [ME-15]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [available]
+              properties:
+                available: { type: boolean }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FoodItem" }
+
+  /api/menu/items/{itemId}/images:
+    post:
+      tags: [Menu]
+      operationId: uploadFoodItemImage
+      x-requirements: [ME-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                isPrimary: { type: boolean, default: false }
+      responses:
+        "201":
+          description: Uploaded
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Image" }
+        "413": { $ref: "#/components/responses/UploadRejected" }
+        "415": { $ref: "#/components/responses/UploadRejected" }
+
+  /api/menu/items/{itemId}/images/{imageId}:
+    delete:
+      tags: [Menu]
+      operationId: deleteFoodItemImage
+      x-requirements: [ME-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - name: imageId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "204": { description: Deleted }
+
+  /api/menu/items/{itemId}/variants:
+    post:
+      tags: [Menu]
+      operationId: addVariant
+      x-requirements: [ME-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VariantRequest" }
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Variant" }
+
+  /api/menu/items/{itemId}/variants/{variantId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: itemId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+      - name: variantId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    patch:
+      tags: [Menu]
+      operationId: updateVariant
+      x-requirements: [ME-13]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/VariantRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Variant" }
+    delete:
+      tags: [Menu]
+      operationId: archiveVariant
+      x-requirements: [ME-13]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204": { description: Archived }
+
+  /api/menu/items/{itemId}/addons:
+    post:
+      tags: [Menu]
+      operationId: addAddon
+      x-requirements: [ME-14]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddonRequest" }
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Addon" }
+
+  /api/menu/items/{itemId}/addons/{addonId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: itemId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+      - name: addonId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    patch:
+      tags: [Menu]
+      operationId: updateAddon
+      x-requirements: [ME-14]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AddonRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Addon" }
+    delete:
+      tags: [Menu]
+      operationId: archiveAddon
+      x-requirements: [ME-14]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204": { description: Archived }
+
+  /api/menu/allergens:
+    get:
+      tags: [Menu]
+      operationId: listAllergenDictionary
+      summary: Global allergen dictionary
+      x-requirements: [ME-11]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Allergens
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Allergen" }
+
+  /api/menu/items/{itemId}/allergens:
+    put:
+      tags: [Menu]
+      operationId: setFoodItemAllergens
+      x-requirements: [ME-11]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [allergenIds]
+              properties:
+                allergenIds:
+                  type: array
+                  items: { type: integer, minimum: 1 }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/FoodItem" }
+
+  /api/menu/publish:
+    post:
+      tags: [Menu]
+      operationId: publishMenu
+      summary: Mark current menu snapshot as published and bump cache version
+      x-requirements: [ME-19]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Published
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { type: integer, example: 42 }
+                  publishedAt: { type: string, format: date-time }
+
+  # ----- Tables & QR -----
+  /api/tables:
+    get:
+      tags: [Table]
+      operationId: listTables
+      x-requirements: [QR-01, QR-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: active
+          in: query
+          schema: { type: boolean }
+      responses:
+        "200":
+          description: Tables
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Table" }
+    post:
+      tags: [Table]
+      operationId: createTable
+      x-requirements: [QR-01, QR-04]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TableCreateRequest" }
+      responses:
+        "201":
+          description: Created with initial QR
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Table" }
+        "403":
+          description: Subscription limit reached (max_tables)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/tables/{tableId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: tableId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    get:
+      tags: [Table]
+      operationId: getTable
+      x-requirements: [QR-01]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Table
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Table" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Table]
+      operationId: updateTable
+      x-requirements: [QR-01, QR-03]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TableUpdateRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Table" }
+    delete:
+      tags: [Table]
+      operationId: deactivateTable
+      x-requirements: [QR-03]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204": { description: Deactivated }
+
+  /api/tables/{tableId}/qr:
+    get:
+      tags: [Table]
+      operationId: getTableQr
+      summary: Fetch QR (PNG) for the current active token
+      x-requirements: [QR-05, QR-06]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: tableId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - name: size
+          in: query
+          schema: { type: integer, minimum: 128, maximum: 1024, default: 512 }
+      responses:
+        "200":
+          description: PNG
+          content:
+            image/png:
+              schema: { type: string, format: binary }
+
+  /api/tables/{tableId}/qr/regenerate:
+    post:
+      tags: [Table]
+      operationId: regenerateTableQr
+      summary: Invalidate old token, issue a new one (QR-07, rule 7)
+      x-requirements: [QR-07]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: tableId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: New QR issued
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Table" }
+
+  /api/tables/occupancy:
+    get:
+      tags: [Table]
+      operationId: tableOccupancy
+      summary: Current live parties per table (staff dashboard)
+      x-requirements: [QR-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Occupancy
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TableOccupancy" }
+
+  # ----- Dining sessions (staff) -----
+  /api/dining-sessions:
+    get:
+      tags: [DiningSession]
+      operationId: listDiningSessions
+      x-requirements: [QR-08, QR-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: status
+          in: query
+          schema: { type: string, enum: [ACTIVE, CLOSING, CLOSED, EXPIRED] }
+        - name: tableId
+          in: query
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Sessions page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiningSessionPage" }
+
+  /api/dining-sessions/{sessionId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: sessionId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    get:
+      tags: [DiningSession]
+      operationId: getDiningSession
+      x-requirements: [QR-10, CA-07]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiningSessionDetail" }
+
+  /api/dining-sessions/{sessionId}/close:
+    post:
+      tags: [DiningSession]
+      operationId: closeDiningSession
+      summary: Close a session (D-23). `force=true` + reason needed if non-terminal/unpaid orders exist
+      x-requirements: [CA-11, CA-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CloseSessionRequest" }
+      responses:
+        "200":
+          description: Closed
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DiningSessionDetail" }
+        "409":
+          description: Non-terminal/unpaid orders without `force=true`
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/dining-sessions/{sessionId}/cancel-all-orders:
+    post:
+      tags: [DiningSession]
+      operationId: cancelAllOpenOrdersInParty
+      summary: Cancel all open orders of a party (D-07)
+      x-requirements: [CA-09]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3, maxLength: 255 }
+      responses:
+        "200":
+          description: Cancelled orders summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  cancelledOrderIds:
+                    type: array
+                    items: { type: string, format: ulid }
+
+  # ----- Public: QR scan / party join -----
+  /api/public/qr/{token}/scan:
+    post:
+      tags: [PublicQR]
+      operationId: scanQrToken
+      summary: Resolve a QR token and return open parties (D-05)
+      description: |
+        Rate-limited: 60 / minute per IP. Returns open parties with label + member count only
+        (no customer identities, D-05 privacy rule).
+      x-requirements: [QR-10, QR-11, QR-12]
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string, minLength: 20, maxLength: 128 }
+      responses:
+        "200":
+          description: Resolved
+          headers:
+            X-RateLimit-Limit: { schema: { type: integer } }
+            X-RateLimit-Remaining: { schema: { type: integer } }
+            X-RateLimit-Reset: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QrScanResponse" }
+        "410":
+          description: QR token revoked (QR regenerated)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/public/dining-sessions/join:
+    post:
+      tags: [PublicQR]
+      operationId: joinOrCreateParty
+      summary: Join an existing party or start a new one (D-05)
+      description: |
+        Rate-limited: 10/min per IP + 5/min per table. On success, a new customer-session is
+        issued; the token is returned in the response body AND set as the `qr_cs` cookie
+        (`HttpOnly; Secure; SameSite=Lax`).
+      x-requirements: [QR-10, QR-11, QR-12]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/JoinPartyRequest" }
+      responses:
+        "200":
+          description: Joined or created
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+              description: "qr_cs=<token>; HttpOnly; Secure; SameSite=Lax"
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/JoinPartyResponse" }
+        "403":
+          description: Ordering subscription inactive (D-13)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "409":
+          description: Table full or party label race
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/public/me/session:
+    get:
+      tags: [PublicQR]
+      operationId: getCustomerSession
+      summary: Resume the current customer session (refresh case)
+      x-requirements: [QR-12]
+      security: [{ customerSession: [] }]
+      responses:
+        "200":
+          description: Session
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/CustomerSessionView" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+
+  # ----- Public: menu browse -----
+  /api/public/menu/{slug}:
+    get:
+      tags: [PublicMenu]
+      operationId: getPublicMenu
+      summary: Branded public menu by slug (CU-01..15)
+      description: Cached, Redis-backed; p95 < 500 ms (SRS §9).
+      x-requirements: [CU-01, CU-02, CU-07, CU-08, CU-09, CU-13, CU-14, CU-15]
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z0-9-]+$" }
+      responses:
+        "200":
+          description: Menu
+          headers:
+            X-RateLimit-Limit: { schema: { type: integer } }
+            X-RateLimit-Remaining: { schema: { type: integer } }
+            ETag: { schema: { type: string } }
+            Cache-Control: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicMenu" }
+        "301":
+          description: Slug was changed; location header points to the current slug (D-06)
+          headers:
+            Location: { schema: { type: string } }
+        "403":
+          description: Menu subscription inactive
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "423":
+          description: Restaurant suspended
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/public/menu/{slug}/items/{itemId}:
+    get:
+      tags: [PublicMenu]
+      operationId: getPublicMenuItem
+      x-requirements: [CU-07, CU-08]
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: Item
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublicFoodItem" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/public/menu/{slug}/items/{itemId}/reviews:
+    get:
+      tags: [PublicMenu]
+      operationId: getPublicItemReviews
+      x-requirements: [CU-13, RV-10]
+      security: []
+      parameters:
+        - name: slug
+          in: path
+          required: true
+          schema: { type: string }
+        - name: itemId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Reviews
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewPage" }
+        "403":
+          description: Ordering not subscribed (reviews hidden, D-13)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  # ----- Public: cart (D-21) -----
+  /api/public/cart:
+    get:
+      tags: [Cart]
+      operationId: getCart
+      x-requirements: [OR-01, OR-02, OR-03]
+      security: [{ customerSession: [] }]
+      responses:
+        "200":
+          description: Cart (with live quote)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Cart" }
+        "403":
+          description: Ordering not subscribed
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+    delete:
+      tags: [Cart]
+      operationId: clearCart
+      x-requirements: [OR-04]
+      security: [{ customerSession: [] }]
+      responses:
+        "204": { description: Cart cleared }
+
+  /api/public/cart/items:
+    post:
+      tags: [Cart]
+      operationId: addCartItem
+      x-requirements: [OR-01, OR-02]
+      security: [{ customerSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CartItemRequest" }
+      responses:
+        "201":
+          description: Added
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Cart" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "409":
+          description: Food item unavailable
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/public/cart/items/{itemId}:
+    parameters:
+      - name: itemId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    patch:
+      tags: [Cart]
+      operationId: updateCartItem
+      x-requirements: [OR-03]
+      security: [{ customerSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                quantity: { type: integer, minimum: 1, maximum: 99 }
+                specialInstructions: { type: string, maxLength: 255 }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Cart" }
+    delete:
+      tags: [Cart]
+      operationId: removeCartItem
+      x-requirements: [OR-04]
+      security: [{ customerSession: [] }]
+      responses:
+        "204": { description: Removed }
+
+  # ----- Public: orders -----
+  /api/public/orders:
+    post:
+      tags: [PublicOrder]
+      operationId: submitOrder
+      summary: Submit an order (rule 3 idempotency, rule 2 snapshots, D-07/D-08/D-13)
+      description: |
+        REQUIRES `Idempotency-Key` header. Same key + same body hash → same response (200 replay).
+        Same key + different body hash → 409 `IDEMPOTENCY_KEY_REUSED`. Server computes prices,
+        tax and service charge from current DB values (never cache). If client's `expectedTotal`
+        differs → 409 `ORDER_PRICE_CHANGED` with the fresh quote. Persist-then-publish via outbox
+        (rule 5). Rate limit: 30/min per customer session, 300/min per restaurant.
+      x-requirements: [OR-07, OR-12, OR-13, OR-14]
+      security: [{ customerSession: [] }]
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OrderSubmitRequest" }
+      responses:
+        "200":
+          description: Idempotent replay (same key + hash)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "201":
+          description: Order created
+          headers:
+            Location:
+              schema: { type: string }
+              description: /api/public/orders/{publicId}
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403":
+          description: Ordering not subscribed / session closed / outside opening hours
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "409":
+          description: |
+            Conflict. Possible `code` values:
+              - `ORDER_PRICE_CHANGED` — body includes the fresh quote
+              - `ORDER_ITEM_UNAVAILABLE` — one or more items became unavailable
+              - `IDEMPOTENCY_KEY_REUSED` — same key, different payload
+              - `DINING_SESSION_CLOSED` — session is CLOSING/CLOSED/EXPIRED (D-23)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+    get:
+      tags: [PublicOrder]
+      operationId: listMyOrders
+      summary: List the current customer session's orders (OR-13)
+      x-requirements: [OR-13]
+      security: [{ customerSession: [] }]
+      parameters:
+        - name: updatedSince
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Orders
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrderPage" }
+
+  /api/public/orders/{publicId}:
+    get:
+      tags: [PublicOrder]
+      operationId: getMyOrder
+      x-requirements: [OR-13]
+      security: [{ customerSession: [] }]
+      parameters:
+        - name: publicId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: Order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ----- Staff: orders -----
+  /api/orders:
+    get:
+      tags: [Order]
+      operationId: listOrders
+      summary: List orders (CA-07, CA-08)
+      x-requirements: [CA-07, CA-08, OR-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: status
+          in: query
+          schema: { $ref: "#/components/schemas/OrderStatus" }
+        - name: tableId
+          in: query
+          schema: { type: string, format: ulid }
+        - name: diningSessionId
+          in: query
+          schema: { type: string, format: ulid }
+        - name: updatedSince
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+        - $ref: "#/components/parameters/Sort"
+      responses:
+        "200":
+          description: Orders page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OrderPage" }
+
+  /api/orders/{orderId}:
+    parameters:
+      - $ref: "#/components/parameters/XRestaurantId"
+      - name: orderId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    get:
+      tags: [Order]
+      operationId: getOrder
+      x-requirements: [CA-07]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Order
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/orders/{orderId}/history:
+    get:
+      tags: [Order]
+      operationId: getOrderHistory
+      summary: Status transitions for an order (CLAUDE.md non-negotiable 6)
+      x-requirements: [CA-07]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: History
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/OrderStatusHistoryEntry" }
+
+  /api/orders/{orderId}/accept:
+    post:
+      tags: [Order]
+      operationId: acceptOrder
+      x-requirements: [CA-04, CA-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: Accepted
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "409":
+          description: Invalid state transition (D-07)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/orders/{orderId}/reject:
+    post:
+      tags: [Order]
+      operationId: rejectOrder
+      x-requirements: [CA-04]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RejectRequest" }
+      responses:
+        "200":
+          description: Rejected
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "409":
+          description: Invalid state transition
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/orders/{orderId}/transition:
+    post:
+      tags: [Order]
+      operationId: transitionOrder
+      summary: Move through PREPARING → READY → SERVED → COMPLETED (D-07)
+      x-requirements: [CA-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to]
+              properties:
+                to: { $ref: "#/components/schemas/OrderStatus" }
+      responses:
+        "200":
+          description: Transitioned
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "409":
+          description: Invalid state transition or optimistic lock
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/orders/{orderId}/cancel:
+    post:
+      tags: [Order]
+      operationId: cancelOrder
+      summary: Cancel one order (CASHIER+, reason required, audited, D-07)
+      x-requirements: [CA-09, CA-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CancelRequest" }
+      responses:
+        "200":
+          description: Cancelled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Order" }
+        "409":
+          description: Not cancellable (READY/SERVED/COMPLETED) — code `ORDER_NOT_CANCELLABLE`
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  # ----- Payments (CA-12, D-09) -----
+  /api/dining-sessions/{sessionId}/bill:
+    get:
+      tags: [Payment]
+      operationId: getSessionBill
+      summary: Generate the consolidated bill for a dining session
+      x-requirements: [CA-11, CA-12]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: Bill
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Bill" }
+
+  /api/dining-sessions/{sessionId}/payments:
+    get:
+      tags: [Payment]
+      operationId: listSessionPayments
+      x-requirements: [CA-12]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: Payments
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Payment" }
+    post:
+      tags: [Payment]
+      operationId: recordPayment
+      summary: Record a payment against the session (optionally scoped to specific orders, D-09)
+      x-requirements: [CA-12]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RecordPaymentRequest" }
+      responses:
+        "201":
+          description: Recorded
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Payment" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+
+  # ----- Reviews -----
+  /api/public/reviews:
+    post:
+      tags: [PublicReview]
+      operationId: submitReview
+      summary: Submit a review for an eligible order item (D-10)
+      description: |
+        Eligible when the order is SERVED or COMPLETED. One review per order item. Window 7 days
+        after item became eligible. Rate limit 10/day per customer session.
+      x-requirements: [RV-04, RV-05, RV-06]
+      security: [{ customerSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewSubmitRequest" }
+      responses:
+        "201":
+          description: Created, auto-published
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Review" }
+        "400": { $ref: "#/components/responses/ValidationFailed" }
+        "403":
+          description: |
+            Not eligible (`REVIEW_NOT_ELIGIBLE`), ordering not subscribed (`ORDERING_NOT_SUBSCRIBED`)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "409":
+          description: Already reviewed (`REVIEW_ALREADY_EXISTS`) or window closed (`REVIEW_WINDOW_EXPIRED`)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "429": { $ref: "#/components/responses/RateLimited" }
+
+  /api/public/reviews/{reviewId}:
+    parameters:
+      - name: reviewId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    patch:
+      tags: [PublicReview]
+      operationId: editReview
+      summary: Edit a review within 48h (D-10, one edit)
+      x-requirements: [RV-04]
+      security: [{ customerSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ReviewEditRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Review" }
+        "409":
+          description: Edit window closed or already edited
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/public/reviews/{reviewId}/report:
+    post:
+      tags: [PublicReview]
+      operationId: reportReview
+      summary: Report a review for moderation (RV-11)
+      x-requirements: [RV-11]
+      security: [{ customerSession: [] }]
+      parameters:
+        - name: reviewId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        "202": { description: Report submitted }
+
+  /api/public/reviews/eligible:
+    get:
+      tags: [PublicReview]
+      operationId: listEligibleReviewTargets
+      summary: Items the current customer session can still review
+      x-requirements: [RV-04]
+      security: [{ customerSession: [] }]
+      responses:
+        "200":
+          description: Eligible items
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/ReviewEligibility" }
+
+  /api/reviews:
+    get:
+      tags: [Review]
+      operationId: listReviewsStaff
+      x-requirements: [RV-10, RV-12]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: status
+          in: query
+          schema: { type: string, enum: [PUBLISHED, HIDDEN, REPORTED, REMOVED] }
+        - name: foodItemId
+          in: query
+          schema: { type: string, format: ulid }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Reviews
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewPage" }
+
+  /api/reviews/{reviewId}/respond:
+    post:
+      tags: [Review]
+      operationId: respondToReview
+      summary: Restaurant response (RV-12)
+      x-requirements: [RV-12]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: reviewId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [response]
+              properties:
+                response: { type: string, maxLength: 1000 }
+      responses:
+        "200":
+          description: Responded
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Review" }
+
+  /api/reviews/{reviewId}/hide:
+    post:
+      tags: [Review]
+      operationId: hideReview
+      summary: Hide pending platform decision (D-10, RV-13)
+      x-requirements: [RV-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: reviewId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, minLength: 3, maxLength: 500 }
+      responses:
+        "200":
+          description: Hidden
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Review" }
+
+  # ----- Notifications -----
+  /api/notifications:
+    get:
+      tags: [Notification]
+      operationId: listNotifications
+      x-requirements: [NT-06, NT-07]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: since
+          in: query
+          schema: { type: string, format: date-time }
+        - name: unreadOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Notifications
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/NotificationPage" }
+
+  /api/notifications/{notificationId}/read:
+    post:
+      tags: [Notification]
+      operationId: markNotificationRead
+      x-requirements: [NT-06]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: notificationId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "204": { description: Marked read }
+
+  /api/notifications/test:
+    post:
+      tags: [Notification]
+      operationId: sendTestNotification
+      summary: Send a test notification to the cashier topic (OWNER/MANAGER)
+      x-requirements: [NT-01]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "202": { description: Queued }
+
+  # ----- Subscriptions (restaurant side) -----
+  /api/subscriptions/plans:
+    get:
+      tags: [Subscription]
+      operationId: listPlans
+      summary: List subscription plans (Menu + Ordering)
+      x-requirements: [SA-07]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Plans
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SubscriptionPlan" }
+
+  /api/subscriptions:
+    get:
+      tags: [Subscription]
+      operationId: listMySubscriptions
+      summary: Current subscriptions for the active restaurant
+      x-requirements: [SA-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Subscriptions
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Subscription" }
+
+  /api/subscriptions/upgrade:
+    post:
+      tags: [Subscription]
+      operationId: upgradeSubscription
+      summary: Request plan change (OWNER)
+      x-requirements: [SA-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionChangeRequest" }
+      responses:
+        "202":
+          description: Change requested (pending platform admin)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+
+  # ----- Analytics -----
+  /api/analytics/dashboard:
+    get:
+      tags: [Analytics]
+      operationId: analyticsDashboard
+      x-requirements: [AN-01, AN-02]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: KPIs
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AnalyticsDashboard" }
+
+  /api/analytics/orders-over-time:
+    get:
+      tags: [Analytics]
+      operationId: ordersOverTime
+      x-requirements: [AN-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+        - name: bucket
+          in: query
+          schema: { type: string, enum: [HOUR, DAY, WEEK, MONTH], default: DAY }
+      responses:
+        "200":
+          description: Series
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TimeSeries" }
+
+  /api/analytics/top-items:
+    get:
+      tags: [Analytics]
+      operationId: topItems
+      x-requirements: [AN-04]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+        - name: limit
+          in: query
+          schema: { type: integer, default: 10, maximum: 100 }
+      responses:
+        "200":
+          description: Top items
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/TopItemRow" }
+
+  /api/analytics/revenue:
+    get:
+      tags: [Analytics]
+      operationId: revenueAnalytics
+      x-requirements: [AN-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+        - name: from
+          in: query
+          schema: { type: string, format: date }
+        - name: to
+          in: query
+          schema: { type: string, format: date }
+      responses:
+        "200":
+          description: Revenue
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RevenueReport" }
+
+  # ----- Platform Admin -----
+  /api/platform/restaurants:
+    get:
+      tags: [PlatformAdmin]
+      operationId: platformListRestaurants
+      x-requirements: [SA-02]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: status
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Restaurants
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantAdminPage" }
+
+  /api/platform/restaurants/{restaurantId}/suspend:
+    post:
+      tags: [PlatformAdmin]
+      operationId: suspendRestaurant
+      x-requirements: [SA-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: restaurantId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                reason: { type: string, maxLength: 500 }
+      responses:
+        "200":
+          description: Suspended
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+
+  /api/platform/restaurants/{restaurantId}/activate:
+    post:
+      tags: [PlatformAdmin]
+      operationId: activateRestaurant
+      x-requirements: [SA-04]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: restaurantId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: Activated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+
+  /api/platform/restaurants/{restaurantId}/approve:
+    post:
+      tags: [PlatformAdmin]
+      operationId: approveRestaurant
+      summary: Approve PENDING_APPROVAL restaurant (D-11)
+      x-requirements: [SA-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: restaurantId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      responses:
+        "200":
+          description: Approved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Restaurant" }
+
+  /api/platform/plans:
+    get:
+      tags: [PlatformAdmin]
+      operationId: platformListPlans
+      x-requirements: [SA-07]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Plans
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/SubscriptionPlan" }
+    post:
+      tags: [PlatformAdmin]
+      operationId: createPlan
+      x-requirements: [SA-07]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionPlanRequest" }
+      responses:
+        "201":
+          description: Created
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionPlan" }
+
+  /api/platform/plans/{planId}:
+    parameters:
+      - name: planId
+        in: path
+        required: true
+        schema: { type: string, format: ulid }
+    patch:
+      tags: [PlatformAdmin]
+      operationId: updatePlan
+      x-requirements: [SA-07]
+      security: [{ keycloakJwt: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionPlanRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SubscriptionPlan" }
+    delete:
+      tags: [PlatformAdmin]
+      operationId: deletePlan
+      x-requirements: [SA-07]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "204": { description: Deleted }
+
+  /api/platform/subscriptions:
+    get:
+      tags: [PlatformAdmin]
+      operationId: platformListSubscriptions
+      x-requirements: [SA-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: restaurantId
+          in: query
+          schema: { type: string, format: ulid }
+        - name: status
+          in: query
+          schema: { type: string }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Subscriptions
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Subscription" }
+
+  /api/platform/subscriptions/{subscriptionId}:
+    patch:
+      tags: [PlatformAdmin]
+      operationId: platformUpdateSubscription
+      summary: Change plan / state / dates (PLATFORM_ADMIN)
+      x-requirements: [SA-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: subscriptionId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SubscriptionAdminUpdate" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Subscription" }
+
+  /api/platform/moderation/reviews:
+    get:
+      tags: [PlatformAdmin]
+      operationId: moderationQueue
+      x-requirements: [SA-10, SA-11, RV-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Queue
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ReviewPage" }
+
+  /api/platform/moderation/reviews/{reviewId}/decide:
+    post:
+      tags: [PlatformAdmin]
+      operationId: moderateReview
+      x-requirements: [SA-10, SA-11, RV-13]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: reviewId
+          in: path
+          required: true
+          schema: { type: string, format: ulid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ModerationDecisionRequest" }
+      responses:
+        "200":
+          description: Decided
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Review" }
+
+  /api/platform/stats:
+    get:
+      tags: [PlatformAdmin]
+      operationId: platformStats
+      x-requirements: [SA-09]
+      security: [{ keycloakJwt: [] }]
+      responses:
+        "200":
+          description: Stats
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PlatformStats" }
+
+  /api/platform/audit:
+    get:
+      tags: [PlatformAdmin]
+      operationId: platformAuditLog
+      x-requirements: [SA-12]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - name: restaurantId
+          in: query
+          schema: { type: string, format: ulid }
+        - name: action
+          in: query
+          schema: { type: string }
+        - name: from
+          in: query
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          schema: { type: string, format: date-time }
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/Size"
+      responses:
+        "200":
+          description: Audit
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuditPage" }
+
+  # ----- Media (LOCAL storage, signed URL) -----
+  /media/{key}:
+    get:
+      tags: [Media]
+      operationId: fetchMedia
+      summary: LOCAL storage media endpoint (D-17). Signed + expiring.
+      security: []
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema: { type: string }
+        - name: token
+          in: query
+          required: true
+          schema: { type: string }
+        - name: exp
+          in: query
+          required: true
+          schema: { type: integer, description: Unix epoch seconds }
+      responses:
+        "200":
+          description: Binary
+          content:
+            application/octet-stream:
+              schema: { type: string, format: binary }
+        "403":
+          description: Invalid or expired signature
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  # ----- Health -----
+  /actuator/health:
+    get:
+      tags: [Health]
+      operationId: health
+      summary: Aggregated health (public overview; groups available)
+      security: []
+      responses:
+        "200":
+          description: UP
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /actuator/health/liveness:
+    get:
+      tags: [Health]
+      operationId: liveness
+      security: []
+      responses:
+        "200":
+          description: Liveness
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+  /actuator/health/readiness:
+    get:
+      tags: [Health]
+      operationId: readiness
+      security: []
+      responses:
+        "200":
+          description: Readiness
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Health" }
+
+components:
+  securitySchemes:
+    keycloakJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        Keycloak-issued JWT. Issuer: `http://<keycloak-host>/realms/qrmenu`. Audience: `qrmenu-backend`.
+        RS256 pinned. Realm role `PLATFORM_ADMIN` grants `/api/platform/**`. Restaurant roles live in
+        the app DB and are resolved from `RestaurantUser` after `X-Restaurant-Id` is validated (D-15).
+    customerSession:
+      type: apiKey
+      in: header
+      name: X-Customer-Session
+      description: |
+        Opaque 256-bit customer-session token (D-04). Alternatively accepted as the `qr_cs` cookie
+        (`HttpOnly; Secure; SameSite=Lax`). Hashed server-side; never logged in full.
+
+  parameters:
+    XRestaurantId:
+      name: X-Restaurant-Id
+      in: header
+      required: true
+      description: |
+        Opaque public ID of the restaurant the staff user is acting on (D-15). Validated on every
+        request against `RestaurantUser` membership. Omitted/blank → 400 `VALIDATION_FAILED`.
+        Not a member → 403 `TENANT_MISMATCH`. Platform admin endpoints ignore this header.
+      schema: { type: string, format: ulid }
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Client-chosen key, 16..128 printable chars. Same key + same payload → same response (rule 3).
+      schema: { type: string, minLength: 16, maxLength: 128 }
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 0, default: 0 }
+    Size:
+      name: size
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 20 }
+    Sort:
+      name: sort
+      in: query
+      description: "`field,ASC|DESC` — e.g. `createdAt,DESC`"
+      schema: { type: string }
+
+  responses:
+    ValidationFailed:
+      description: Validation failed
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    Unauthenticated:
+      description: Unauthenticated
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    Forbidden:
+      description: Forbidden
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    NotFound:
+      description: Not found
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    RateLimited:
+      description: Rate limit exceeded
+      headers:
+        Retry-After: { schema: { type: integer } }
+        X-RateLimit-Limit: { schema: { type: integer } }
+        X-RateLimit-Remaining: { schema: { type: integer } }
+        X-RateLimit-Reset: { schema: { type: integer } }
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    OptimisticLock:
+      description: Optimistic concurrency conflict (`@Version` mismatch)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    UpstreamUnavailable:
+      description: Upstream dependency unavailable
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+    UploadRejected:
+      description: Upload rejected (too large or unsupported format)
+      content:
+        application/problem+json:
+          schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  schemas:
+    ProblemDetail:
+      type: object
+      description: RFC 9457 problem details with a stable `code`.
+      required: [type, title, status, code]
+      properties:
+        type: { type: string, format: uri, default: "about:blank" }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        instance: { type: string }
+        code:
+          type: string
+          description: |
+            Stable machine-readable code. Catalog:
+              - `VALIDATION_FAILED`
+              - `UNAUTHENTICATED` (a.k.a. `AUTH_REQUIRED`)
+              - `FORBIDDEN`
+              - `ROLE_INSUFFICIENT`
+              - `NOT_FOUND` (a.k.a. `RESOURCE_NOT_FOUND`)
+              - `TENANT_MISMATCH`
+              - `ORDERING_NOT_SUBSCRIBED`
+              - `MENU_NOT_SUBSCRIBED`
+              - `TABLE_FULL`
+              - `PARTY_NOT_FOUND`
+              - `PARTY_LABEL_RACE`
+              - `SESSION_CLOSED` (a.k.a. `DINING_SESSION_CLOSED`)
+              - `ORDER_PRICE_CHANGED`
+              - `ORDER_ITEM_UNAVAILABLE`
+              - `IDEMPOTENCY_CONFLICT` (a.k.a. `IDEMPOTENCY_KEY_REUSED`)
+              - `OPTIMISTIC_LOCK`
+              - `RATE_LIMITED` (a.k.a. `RATE_LIMIT_EXCEEDED`)
+              - `UPLOAD_REJECTED` (specifics: `IMAGE_TOO_LARGE`, `IMAGE_FORMAT_UNSUPPORTED`)
+              - `INVALID_STATE_TRANSITION`
+              - `ORDER_NOT_CANCELLABLE`
+              - `REVIEW_WINDOW_CLOSED` (a.k.a. `REVIEW_WINDOW_EXPIRED`)
+              - `REVIEW_NOT_ELIGIBLE`
+              - `REVIEW_ALREADY_EXISTS`
+              - `QR_TOKEN_REVOKED`
+              - `RESTAURANT_SUSPENDED`
+              - `RESTAURANT_NOT_PUBLISHED`
+              - `UPSTREAM_UNAVAILABLE`
+        errors:
+          type: array
+          description: Field-level validation errors (populated for VALIDATION_FAILED)
+          items:
+            type: object
+            properties:
+              field: { type: string }
+              message: { type: string }
+
+    Money:
+      type: number
+      format: decimal
+      multipleOf: 0.01
+      minimum: 0
+      description: "DECIMAL(12,2) — never a floating point"
+      example: 1250.00
+
+    Percent:
+      type: number
+      format: decimal
+      multipleOf: 0.01
+      minimum: 0
+      maximum: 100
+
+    RestaurantRole:
+      type: string
+      enum: [OWNER, MANAGER, CASHIER, KITCHEN]
+
+    OrderStatus:
+      type: string
+      enum: [PENDING, ACCEPTED, PREPARING, READY, SERVED, COMPLETED, REJECTED, CANCELLED]
+
+    # --- Auth ---
+    RegisterRequest:
+      type: object
+      required: [ownerName, email, password, restaurantName]
+      properties:
+        ownerName: { type: string, maxLength: 120 }
+        email: { type: string, format: email }
+        password: { type: string, minLength: 10, maxLength: 128, writeOnly: true }
+        phone: { type: string, maxLength: 32 }
+        restaurantName: { type: string, maxLength: 160 }
+        address: { type: string, maxLength: 500 }
+        slug: { type: string, pattern: "^[a-z0-9-]+$", minLength: 3, maxLength: 64 }
+        timezone: { type: string, default: "Asia/Colombo" }
+        currency: { type: string, default: "LKR", minLength: 3, maxLength: 3 }
+
+    RegisterResponse:
+      type: object
+      properties:
+        restaurantPublicId: { type: string, format: ulid }
+        status: { type: string, enum: [PENDING_EMAIL_VERIFICATION, PENDING_APPROVAL, ACTIVE] }
+        verifyEmailSent: { type: boolean }
+
+    Me:
+      type: object
+      properties:
+        sub: { type: string, format: uuid }
+        email: { type: string, format: email }
+        displayName: { type: string }
+        platformAdmin: { type: boolean }
+        memberships:
+          type: array
+          items: { $ref: "#/components/schemas/Membership" }
+
+    Membership:
+      type: object
+      properties:
+        restaurantId: { type: string, format: ulid }
+        restaurantName: { type: string }
+        role: { $ref: "#/components/schemas/RestaurantRole" }
+        status: { type: string, enum: [ACTIVE, DISABLED, INVITED] }
+
+    # --- Staff ---
+    Staff:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        userPublicId: { type: string, format: ulid }
+        email: { type: string, format: email }
+        displayName: { type: string }
+        role: { $ref: "#/components/schemas/RestaurantRole" }
+        status: { type: string, enum: [ACTIVE, DISABLED, INVITED] }
+        invitedAt: { type: string, format: date-time }
+        acceptedAt: { type: string, format: date-time }
+        createdAt: { type: string, format: date-time }
+    StaffInviteRequest:
+      type: object
+      required: [email, displayName, role]
+      properties:
+        email: { type: string, format: email }
+        displayName: { type: string, maxLength: 120 }
+        role: { $ref: "#/components/schemas/RestaurantRole" }
+    StaffUpdateRequest:
+      type: object
+      properties:
+        role: { $ref: "#/components/schemas/RestaurantRole" }
+        status: { type: string, enum: [ACTIVE, DISABLED] }
+    StaffPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/Staff" }
+
+    PageMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        size: { type: integer }
+        totalElements: { type: integer }
+        totalPages: { type: integer }
+
+    # --- Restaurant ---
+    Restaurant:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        slug: { type: string }
+        name: { type: string }
+        description: { type: string }
+        address: { type: string }
+        phone: { type: string }
+        email: { type: string, format: email }
+        currency: { type: string }
+        language: { type: string }
+        timezone: { type: string }
+        logoUrl: { type: string, format: uri }
+        coverUrl: { type: string, format: uri }
+        settings: { $ref: "#/components/schemas/RestaurantSettings" }
+        published: { type: boolean }
+        status: { type: string }
+        createdAt: { type: string, format: date-time }
+
+    RestaurantUpdateRequest:
+      type: object
+      properties:
+        name: { type: string, maxLength: 160 }
+        description: { type: string }
+        address: { type: string, maxLength: 500 }
+        phone: { type: string, maxLength: 32 }
+        email: { type: string, format: email }
+        currency: { type: string, minLength: 3, maxLength: 3 }
+        language: { type: string }
+        timezone: { type: string, description: "IANA zone, D-24" }
+
+    RestaurantSettings:
+      type: object
+      properties:
+        serviceChargeEnabled: { type: boolean, default: true }
+        serviceChargeRate: { $ref: "#/components/schemas/Percent" }
+        taxEnabled: { type: boolean, default: true }
+        taxRate: { $ref: "#/components/schemas/Percent" }
+        taxLabel: { type: string, maxLength: 40, default: "VAT" }
+        maxPartiesPerTable:
+          type: integer
+          minimum: 1
+          maximum: 26
+          default: 4
+          description: D-05 cap
+        allowOrdersWhenClosed: { type: boolean, default: false, description: D-24 }
+
+    OpeningHour:
+      type: object
+      required: [dayOfWeek, opensAt, closesAt]
+      properties:
+        id: { type: string, format: ulid, readOnly: true }
+        dayOfWeek:
+          type: integer
+          minimum: 1
+          maximum: 7
+          description: 1=Mon .. 7=Sun (ISO)
+        opensAt: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$" }
+        closesAt: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$" }
+        closed: { type: boolean, default: false }
+
+    Image:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        url: { type: string, format: uri }
+        width: { type: integer }
+        height: { type: integer }
+        bytes: { type: integer }
+        contentType: { type: string }
+        isPrimary: { type: boolean }
+
+    # --- Menu ---
+    MenuCategory:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        name: { type: string }
+        description: { type: string }
+        displayOrder: { type: integer }
+        archivedAt: { type: string, format: date-time, nullable: true }
+    MenuCategoryCreateRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+        displayOrder: { type: integer, default: 0 }
+    MenuCategoryUpdateRequest:
+      type: object
+      properties:
+        name: { type: string, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+        displayOrder: { type: integer }
+
+    FoodItem:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        categoryId: { type: string, format: ulid }
+        name: { type: string }
+        description: { type: string }
+        basePrice: { $ref: "#/components/schemas/Money" }
+        spiceLevel: { type: string }
+        portionSize: { type: string }
+        preparationMinutes: { type: integer }
+        available: { type: boolean }
+        featured: { type: boolean }
+        bestSeller: { type: boolean }
+        displayOrder: { type: integer }
+        ratingAverage: { type: number, format: float }
+        ratingCount: { type: integer }
+        variants:
+          type: array
+          items: { $ref: "#/components/schemas/Variant" }
+        addons:
+          type: array
+          items: { $ref: "#/components/schemas/Addon" }
+        images:
+          type: array
+          items: { $ref: "#/components/schemas/Image" }
+        allergens:
+          type: array
+          items: { $ref: "#/components/schemas/Allergen" }
+        ingredients:
+          type: array
+          items: { type: string }
+        archivedAt: { type: string, format: date-time, nullable: true }
+    FoodItemCreateRequest:
+      type: object
+      required: [name, categoryId, basePrice]
+      properties:
+        name: { type: string, maxLength: 160 }
+        categoryId: { type: string, format: ulid }
+        description: { type: string }
+        basePrice: { $ref: "#/components/schemas/Money" }
+        spiceLevel: { type: string }
+        portionSize: { type: string }
+        preparationMinutes: { type: integer, minimum: 0, maximum: 240 }
+        featured: { type: boolean, default: false }
+        bestSeller: { type: boolean, default: false }
+        displayOrder: { type: integer, default: 0 }
+        ingredients:
+          type: array
+          items: { type: string, maxLength: 120 }
+        allergenIds:
+          type: array
+          items: { type: integer }
+    FoodItemUpdateRequest:
+      allOf:
+        - $ref: "#/components/schemas/FoodItemCreateRequest"
+        - type: object
+          properties:
+            available: { type: boolean }
+    FoodItemPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/FoodItem" }
+
+    Variant:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        name: { type: string }
+        priceDelta: { $ref: "#/components/schemas/Money" }
+        available: { type: boolean }
+        displayOrder: { type: integer }
+    VariantRequest:
+      type: object
+      required: [name, priceDelta]
+      properties:
+        name: { type: string, maxLength: 80 }
+        priceDelta: { $ref: "#/components/schemas/Money" }
+        available: { type: boolean, default: true }
+        displayOrder: { type: integer, default: 0 }
+
+    Addon:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        name: { type: string }
+        price: { $ref: "#/components/schemas/Money" }
+        available: { type: boolean }
+        displayOrder: { type: integer }
+    AddonRequest:
+      type: object
+      required: [name, price]
+      properties:
+        name: { type: string, maxLength: 80 }
+        price: { $ref: "#/components/schemas/Money" }
+        available: { type: boolean, default: true }
+        displayOrder: { type: integer, default: 0 }
+
+    Allergen:
+      type: object
+      properties:
+        id: { type: integer }
+        code: { type: string }
+        name: { type: string }
+        description: { type: string }
+
+    # --- Table ---
+    Table:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        label: { type: string }
+        seats: { type: integer, nullable: true }
+        active: { type: boolean }
+        qr: { $ref: "#/components/schemas/TableQr" }
+    TableQr:
+      type: object
+      properties:
+        qrImageUrl:
+          type: string
+          format: uri
+          description: Signed URL to the current PNG
+        publicUrl:
+          type: string
+          format: uri
+          description: "/t/{token} (D-06)"
+        issuedAt: { type: string, format: date-time }
+    TableCreateRequest:
+      type: object
+      required: [label]
+      properties:
+        label: { type: string, maxLength: 40 }
+        seats: { type: integer, minimum: 1, maximum: 50 }
+    TableUpdateRequest:
+      type: object
+      properties:
+        label: { type: string, maxLength: 40 }
+        seats: { type: integer, minimum: 1, maximum: 50 }
+        active: { type: boolean }
+    TableOccupancy:
+      type: object
+      properties:
+        tableId: { type: string, format: ulid }
+        label: { type: string }
+        parties:
+          type: array
+          items:
+            type: object
+            properties:
+              sessionId: { type: string, format: ulid }
+              partyLabel: { type: string }
+              status: { type: string }
+              openedAt: { type: string, format: date-time }
+              memberCount: { type: integer }
+              openOrderCount: { type: integer }
+
+    # --- Dining ---
+    DiningSessionDetail:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        tableId: { type: string, format: ulid }
+        tableLabel: { type: string }
+        partyLabel: { type: string }
+        status: { type: string, enum: [ACTIVE, CLOSING, CLOSED, EXPIRED] }
+        openedAt: { type: string, format: date-time }
+        closedAt: { type: string, format: date-time, nullable: true }
+        closedByUser: { type: string, nullable: true }
+        closeReason: { type: string, nullable: true }
+        memberCount: { type: integer }
+        openOrderCount: { type: integer }
+    DiningSessionPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/DiningSessionDetail" }
+    CloseSessionRequest:
+      type: object
+      properties:
+        force: { type: boolean, default: false }
+        reason: { type: string, maxLength: 500 }
+
+    # --- Public QR / Join ---
+    QrScanResponse:
+      type: object
+      properties:
+        restaurantPublicId: { type: string, format: ulid }
+        restaurantName: { type: string }
+        restaurantSlug: { type: string }
+        tablePublicId: { type: string, format: ulid }
+        tableLabel: { type: string }
+        orderingEnabled:
+          type: boolean
+          description: False if Ordering subscription inactive → browse-only (D-13)
+        openParties:
+          type: array
+          description: Labels + member counts only (D-05 privacy)
+          items:
+            type: object
+            properties:
+              partyLabel: { type: string }
+              memberCount: { type: integer }
+              openedAt: { type: string, format: date-time }
+        maxPartiesPerTable: { type: integer }
+
+    JoinPartyRequest:
+      type: object
+      required: [token, intent]
+      properties:
+        token: { type: string, minLength: 20, maxLength: 128 }
+        intent: { type: string, enum: [CREATE, JOIN, SEPARATE] }
+        partyLabel:
+          type: string
+          description: Required when intent=JOIN
+        displayName:
+          type: string
+          maxLength: 40
+          description: Optional, used later for reviews (D-10)
+
+    JoinPartyResponse:
+      type: object
+      properties:
+        customerSessionToken:
+          type: string
+          description: Opaque token. Also set as `qr_cs` cookie. Treat as a secret.
+        customerSessionPublicId: { type: string, format: ulid }
+        diningSessionPublicId: { type: string, format: ulid }
+        partyLabel: { type: string }
+        tableLabel: { type: string }
+        restaurantPublicId: { type: string, format: ulid }
+
+    CustomerSessionView:
+      type: object
+      properties:
+        customerSessionPublicId: { type: string, format: ulid }
+        diningSessionPublicId: { type: string, format: ulid }
+        partyLabel: { type: string }
+        tableLabel: { type: string }
+        restaurantPublicId: { type: string, format: ulid }
+        status: { type: string, enum: [ACTIVE, REVIEW_ONLY, REVOKED] }
+
+    # --- Public menu ---
+    PublicMenu:
+      type: object
+      properties:
+        restaurant:
+          type: object
+          properties:
+            publicId: { type: string, format: ulid }
+            slug: { type: string }
+            name: { type: string }
+            description: { type: string }
+            logoUrl: { type: string, format: uri }
+            coverUrl: { type: string, format: uri }
+            address: { type: string }
+            phone: { type: string }
+            currency: { type: string }
+            language: { type: string }
+            timezone: { type: string }
+            openNow: { type: boolean }
+        categories:
+          type: array
+          items:
+            allOf:
+              - $ref: "#/components/schemas/MenuCategory"
+              - type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/PublicFoodItem" }
+        orderingEnabled: { type: boolean, description: D-13 }
+
+    PublicFoodItem:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        name: { type: string }
+        description: { type: string }
+        basePrice: { $ref: "#/components/schemas/Money" }
+        available: { type: boolean }
+        featured: { type: boolean }
+        bestSeller: { type: boolean }
+        preparationMinutes: { type: integer }
+        images:
+          type: array
+          items: { $ref: "#/components/schemas/Image" }
+        variants:
+          type: array
+          items: { $ref: "#/components/schemas/Variant" }
+        addons:
+          type: array
+          items: { $ref: "#/components/schemas/Addon" }
+        allergens:
+          type: array
+          items: { $ref: "#/components/schemas/Allergen" }
+        ingredients:
+          type: array
+          items: { type: string }
+        ratingAverage: { type: number, format: float }
+        ratingCount: { type: integer }
+
+    # --- Cart ---
+    Cart:
+      type: object
+      properties:
+        customerSessionPublicId: { type: string, format: ulid }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/CartItem" }
+        quote: { $ref: "#/components/schemas/PricingQuote" }
+        updatedAt: { type: string, format: date-time }
+    CartItem:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        foodItemId: { type: string, format: ulid }
+        foodItemName: { type: string }
+        variantId: { type: string, format: ulid, nullable: true }
+        variantName: { type: string, nullable: true }
+        addons:
+          type: array
+          items:
+            type: object
+            properties:
+              addonId: { type: string, format: ulid }
+              name: { type: string }
+              price: { $ref: "#/components/schemas/Money" }
+        quantity: { type: integer, minimum: 1, maximum: 99 }
+        specialInstructions: { type: string, maxLength: 255 }
+        unitPrice: { $ref: "#/components/schemas/Money" }
+        lineTotal: { $ref: "#/components/schemas/Money" }
+    CartItemRequest:
+      type: object
+      required: [foodItemId, quantity]
+      properties:
+        foodItemId: { type: string, format: ulid }
+        variantId: { type: string, format: ulid }
+        addonIds:
+          type: array
+          items: { type: string, format: ulid }
+        quantity: { type: integer, minimum: 1, maximum: 99 }
+        specialInstructions: { type: string, maxLength: 255 }
+    PricingQuote:
+      description: Preview; binding snapshot happens only inside POST /orders (D-08).
+      type: object
+      properties:
+        subtotal: { $ref: "#/components/schemas/Money" }
+        serviceChargeEnabled: { type: boolean }
+        serviceChargeRate: { $ref: "#/components/schemas/Percent" }
+        serviceChargeAmount: { $ref: "#/components/schemas/Money" }
+        taxEnabled: { type: boolean }
+        taxRate: { $ref: "#/components/schemas/Percent" }
+        taxLabel: { type: string }
+        taxAmount: { $ref: "#/components/schemas/Money" }
+        total: { $ref: "#/components/schemas/Money" }
+        currency: { type: string }
+
+    # --- Orders ---
+    OrderSubmitRequest:
+      type: object
+      required: [expectedTotal, items]
+      properties:
+        expectedTotal:
+          allOf: [{ $ref: "#/components/schemas/Money" }]
+          description: Client's expected total; mismatch → 409 ORDER_PRICE_CHANGED.
+        items:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/OrderSubmitItem" }
+        note: { type: string, maxLength: 500 }
+    OrderSubmitItem:
+      type: object
+      required: [foodItemId, quantity]
+      properties:
+        foodItemId: { type: string, format: ulid }
+        variantId: { type: string, format: ulid }
+        addonIds:
+          type: array
+          items: { type: string, format: ulid }
+        quantity: { type: integer, minimum: 1, maximum: 99 }
+        specialInstructions: { type: string, maxLength: 255 }
+
+    Order:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        orderNumber: { type: string, description: "D-14 format `A-MMDD-NNN`", example: "A-0427-015" }
+        status: { $ref: "#/components/schemas/OrderStatus" }
+        restaurantId: { type: string, format: ulid }
+        diningSessionId: { type: string, format: ulid }
+        partyLabel: { type: string }
+        tableLabel: { type: string }
+        customerSessionPublicId: { type: string, format: ulid }
+        note: { type: string, nullable: true }
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/OrderItem" }
+        pricing: { $ref: "#/components/schemas/PricingSnapshot" }
+        currency: { type: string }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        version: { type: integer }
+    OrderItem:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        foodItemId: { type: string, format: ulid }
+        foodItemNameSnapshot: { type: string }
+        variantId: { type: string, format: ulid, nullable: true }
+        variantNameSnapshot: { type: string, nullable: true }
+        addons:
+          type: array
+          items:
+            type: object
+            properties:
+              addonId: { type: string, format: ulid }
+              nameSnapshot: { type: string }
+              priceSnapshot: { $ref: "#/components/schemas/Money" }
+        quantity: { type: integer }
+        unitPriceSnapshot: { $ref: "#/components/schemas/Money" }
+        lineTotal: { $ref: "#/components/schemas/Money" }
+        specialInstructions: { type: string, nullable: true }
+    PricingSnapshot:
+      description: Full snapshot persisted on the order (D-08, rule 2).
+      type: object
+      properties:
+        subtotal: { $ref: "#/components/schemas/Money" }
+        serviceChargeEnabled: { type: boolean }
+        serviceChargeRate: { $ref: "#/components/schemas/Percent" }
+        serviceChargeAmount: { $ref: "#/components/schemas/Money" }
+        taxEnabled: { type: boolean }
+        taxRate: { $ref: "#/components/schemas/Percent" }
+        taxLabel: { type: string }
+        taxAmount: { $ref: "#/components/schemas/Money" }
+        total: { $ref: "#/components/schemas/Money" }
+    OrderPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/Order" }
+    OrderStatusHistoryEntry:
+      type: object
+      properties:
+        at: { type: string, format: date-time }
+        from: { $ref: "#/components/schemas/OrderStatus" }
+        to: { $ref: "#/components/schemas/OrderStatus" }
+        reason: { type: string, nullable: true }
+        actor: { type: string, description: user sub or `SYSTEM` }
+    RejectRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 3, maxLength: 500 }
+    CancelRequest:
+      type: object
+      required: [reason]
+      properties:
+        reason: { type: string, minLength: 3, maxLength: 500 }
+
+    # --- Payments / Bill ---
+    Bill:
+      type: object
+      properties:
+        diningSessionId: { type: string, format: ulid }
+        partyLabel: { type: string }
+        tableLabel: { type: string }
+        orders:
+          type: array
+          items:
+            type: object
+            properties:
+              orderId: { type: string, format: ulid }
+              orderNumber: { type: string }
+              status: { $ref: "#/components/schemas/OrderStatus" }
+              subtotal: { $ref: "#/components/schemas/Money" }
+              serviceChargeAmount: { $ref: "#/components/schemas/Money" }
+              taxAmount: { $ref: "#/components/schemas/Money" }
+              total: { $ref: "#/components/schemas/Money" }
+        totals:
+          type: object
+          properties:
+            subtotal: { $ref: "#/components/schemas/Money" }
+            serviceChargeAmount: { $ref: "#/components/schemas/Money" }
+            taxAmount: { $ref: "#/components/schemas/Money" }
+            grandTotal: { $ref: "#/components/schemas/Money" }
+            paid: { $ref: "#/components/schemas/Money" }
+            due: { $ref: "#/components/schemas/Money" }
+        currency: { type: string }
+    Payment:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        diningSessionId: { type: string, format: ulid }
+        method: { type: string, enum: [CASH, CARD, BANK_TRANSFER, OTHER] }
+        amount: { $ref: "#/components/schemas/Money" }
+        currency: { type: string }
+        reference: { type: string, nullable: true }
+        receivedByUser: { type: string }
+        coveredOrderIds:
+          type: array
+          items: { type: string, format: ulid }
+        createdAt: { type: string, format: date-time }
+    RecordPaymentRequest:
+      type: object
+      required: [method, amount]
+      properties:
+        method: { type: string, enum: [CASH, CARD, BANK_TRANSFER, OTHER] }
+        amount: { $ref: "#/components/schemas/Money" }
+        reference: { type: string, maxLength: 120 }
+        coveredOrderIds:
+          type: array
+          items: { type: string, format: ulid }
+
+    # --- Reviews ---
+    Review:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        foodItemId: { type: string, format: ulid }
+        foodItemName: { type: string }
+        orderItemId: { type: string, format: ulid }
+        orderNumber: { type: string }
+        rating: { type: integer, minimum: 1, maximum: 5 }
+        title: { type: string, nullable: true }
+        body: { type: string }
+        displayName: { type: string }
+        photos:
+          type: array
+          items: { $ref: "#/components/schemas/Image" }
+        status: { type: string, enum: [PUBLISHED, HIDDEN, REMOVED, REPORTED] }
+        restaurantResponse:
+          type: object
+          nullable: true
+          properties:
+            body: { type: string }
+            respondedAt: { type: string, format: date-time }
+            respondedByUser: { type: string }
+        createdAt: { type: string, format: date-time }
+        editedAt: { type: string, format: date-time, nullable: true }
+    ReviewPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/Review" }
+    ReviewSubmitRequest:
+      type: object
+      required: [orderItemId, rating, body]
+      properties:
+        orderItemId: { type: string, format: ulid }
+        rating: { type: integer, minimum: 1, maximum: 5 }
+        title: { type: string, maxLength: 120 }
+        body: { type: string, maxLength: 2000 }
+        displayName: { type: string, maxLength: 40, default: Guest }
+        photoIds:
+          type: array
+          items: { type: string, format: ulid }
+    ReviewEditRequest:
+      type: object
+      properties:
+        rating: { type: integer, minimum: 1, maximum: 5 }
+        title: { type: string, maxLength: 120 }
+        body: { type: string, maxLength: 2000 }
+    ReviewEligibility:
+      type: object
+      properties:
+        orderItemId: { type: string, format: ulid }
+        foodItemId: { type: string, format: ulid }
+        foodItemName: { type: string }
+        orderNumber: { type: string }
+        eligibleUntil: { type: string, format: date-time }
+    ModerationDecisionRequest:
+      type: object
+      required: [decision]
+      properties:
+        decision: { type: string, enum: [RESTORE, REMOVE] }
+        reason: { type: string, maxLength: 500 }
+
+    # --- Notifications ---
+    Notification:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        type: { type: string, example: ORDER_CREATED }
+        payload: { type: object, additionalProperties: true }
+        read: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    NotificationPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/Notification" }
+
+    # --- Subscriptions ---
+    SubscriptionPlan:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        code: { type: string, example: STARTER_MENU }
+        name: { type: string }
+        kind: { type: string, enum: [MENU, ORDERING] }
+        priceMonthly: { $ref: "#/components/schemas/Money" }
+        currency: { type: string }
+        maxTables: { type: integer }
+        maxFoodItems: { type: integer }
+        maxStaff: { type: integer }
+        features:
+          type: array
+          items: { type: string }
+    SubscriptionPlanRequest:
+      type: object
+      required: [code, name, kind, priceMonthly]
+      properties:
+        code: { type: string, maxLength: 48 }
+        name: { type: string, maxLength: 120 }
+        kind: { type: string, enum: [MENU, ORDERING] }
+        priceMonthly: { $ref: "#/components/schemas/Money" }
+        currency: { type: string, default: LKR }
+        maxTables: { type: integer, minimum: 1 }
+        maxFoodItems: { type: integer, minimum: 1 }
+        maxStaff: { type: integer, minimum: 1 }
+        features:
+          type: array
+          items: { type: string }
+    Subscription:
+      type: object
+      properties:
+        id: { type: string, format: ulid }
+        restaurantId: { type: string, format: ulid }
+        kind: { type: string, enum: [MENU, ORDERING] }
+        plan: { $ref: "#/components/schemas/SubscriptionPlan" }
+        status: { type: string, enum: [TRIAL, ACTIVE, EXPIRED, SUSPENDED] }
+        startedAt: { type: string, format: date-time }
+        currentPeriodEnd: { type: string, format: date-time }
+        trialEndsAt: { type: string, format: date-time, nullable: true }
+    SubscriptionChangeRequest:
+      type: object
+      required: [kind, planId]
+      properties:
+        kind: { type: string, enum: [MENU, ORDERING] }
+        planId: { type: string, format: ulid }
+    SubscriptionAdminUpdate:
+      type: object
+      properties:
+        planId: { type: string, format: ulid }
+        status: { type: string, enum: [TRIAL, ACTIVE, EXPIRED, SUSPENDED] }
+        currentPeriodEnd: { type: string, format: date-time }
+        trialEndsAt: { type: string, format: date-time }
+
+    # --- Analytics ---
+    AnalyticsDashboard:
+      type: object
+      properties:
+        windowFrom: { type: string, format: date }
+        windowTo: { type: string, format: date }
+        timezone: { type: string }
+        totalOrders: { type: integer }
+        totalRevenue: { $ref: "#/components/schemas/Money" }
+        averageOrderValue: { $ref: "#/components/schemas/Money" }
+        completionRate: { type: number }
+        activeTables: { type: integer }
+    TimeSeries:
+      type: object
+      properties:
+        bucket: { type: string }
+        points:
+          type: array
+          items:
+            type: object
+            properties:
+              bucketStart: { type: string, format: date-time }
+              orderCount: { type: integer }
+              revenue: { $ref: "#/components/schemas/Money" }
+    TopItemRow:
+      type: object
+      properties:
+        foodItemId: { type: string, format: ulid }
+        name: { type: string }
+        orderedQuantity: { type: integer }
+        revenue: { $ref: "#/components/schemas/Money" }
+    RevenueReport:
+      type: object
+      properties:
+        totalRevenue: { $ref: "#/components/schemas/Money" }
+        subtotal: { $ref: "#/components/schemas/Money" }
+        serviceChargeTotal: { $ref: "#/components/schemas/Money" }
+        taxTotal: { $ref: "#/components/schemas/Money" }
+        byDay:
+          type: array
+          items:
+            type: object
+            properties:
+              date: { type: string, format: date }
+              revenue: { $ref: "#/components/schemas/Money" }
+
+    # --- Platform admin ---
+    RestaurantAdminPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/Restaurant" }
+    PlatformStats:
+      type: object
+      properties:
+        totalRestaurants: { type: integer }
+        activeRestaurants: { type: integer }
+        totalOrdersToday: { type: integer }
+        totalRevenueToday: { $ref: "#/components/schemas/Money" }
+        pendingModerationCount: { type: integer }
+    AuditPage:
+      allOf:
+        - $ref: "#/components/schemas/PageMeta"
+        - type: object
+          properties:
+            content:
+              type: array
+              items: { $ref: "#/components/schemas/AuditEntry" }
+    AuditEntry:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        at: { type: string, format: date-time }
+        actorType: { type: string }
+        actorLabel: { type: string }
+        restaurantId: { type: string, format: ulid, nullable: true }
+        action: { type: string }
+        targetType: { type: string }
+        targetId: { type: string, nullable: true }
+        metadata: { type: object, additionalProperties: true }
+        ip: { type: string, nullable: true }
+
+    Health:
+      type: object
+      properties:
+        status: { type: string, enum: [UP, DOWN, OUT_OF_SERVICE, UNKNOWN] }
+        components:
+          type: object
+          additionalProperties: true
+
+# ----- WebSocket contract (non-OpenAPI) -----
+x-websocket:
+  endpoint: /ws
+  protocol: STOMP 1.2 over WebSocket (SockJS fallback optional)
+  authentication:
+    description: |
+      Required on the CONNECT frame. Staff clients send `Authorization: Bearer <jwt>` (Keycloak JWT,
+      same validation as HTTP: RS256, issuer `http://<kc-host>/realms/qrmenu`, audience
+      `qrmenu-backend`). Customer clients send `X-Customer-Session: <opaque-token>` (D-04).
+      Missing or invalid credentials → STOMP ERROR frame and the TCP connection is closed.
+    staff:
+      header: Authorization
+      scheme: Bearer
+    customer:
+      header: X-Customer-Session
+  subscribe:
+    description: |
+      On SUBSCRIBE the inbound interceptor parses the destination and re-checks authorization
+      against the live `RestaurantUser` membership (staff) or against the customer session's
+      dining-session binding (customer). All destinations are tenant-prefixed. Ordering-subscription
+      gating applies (D-13) — if inactive, all topics except public menu reads are refused.
+    destinations:
+      - destination: /topic/restaurants/{restaurantId}/orders
+        audience: staff (any role in that restaurant)
+        auth: keycloakJwt
+        payload: Order event (ORDER_CREATED, ORDER_STATUS_CHANGED, ORDER_CANCELLED)
+        requirements: [NT-01, NT-05]
+      - destination: /topic/restaurants/{restaurantId}/kitchen
+        audience: staff (KITCHEN|CASHIER|MANAGER|OWNER)
+        auth: keycloakJwt
+        payload: Accepted/preparing-order events for the kitchen board
+      - destination: /topic/restaurants/{restaurantId}/reviews
+        audience: staff (MANAGER|OWNER)
+        auth: keycloakJwt
+        payload: Review posted/reported/moderation events
+      - destination: /topic/sessions/{diningSessionPublicId}/orders
+        audience: customer bound to that dining session
+        auth: customerSession
+        payload: Status updates for orders in the party (customer only sees their own)
+        requirements: [NT-02, NT-03, NT-04]
+      - destination: /user/queue/notifications
+        audience: current authenticated principal (staff or customer)
+        auth: keycloakJwt or customerSession
+        payload: Per-user private messages (direct)
+  heartbeats:
+    client: 10000
+    server: 10000
+    idleDisconnectMs: 60000
+  reconnect:
+    description: |
+      After a reconnect the client should fetch missed events over REST before relying on new STOMP
+      frames: `GET /api/orders?updatedSince=T` and `GET /api/notifications?since=T` (NT-07, rule 5).
+      WebSocket delivery is best-effort. The DB is the single source of truth.
