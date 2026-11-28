@@ -223,3 +223,5 @@ Ordering outside opening hours is **rejected** unless `allow_orders_when_closed=
 
 ## New questions raised by agents
 <!-- Agents append here: ID, phase, question, options, their recommendation -->
+
+- **Q-A01 (architect, Phase 0, 2026-11-28, audit trail of owner override, not a question):** The product owner has overridden the module-internal layering previously described in ADR-0001 (`api / application / domain / infrastructure` with per-module entities). The binding convention from 2026-11-28 is a traditional Spring layout per module (`controller / service / repository / dto / exception / config`) with a single JPA entity registry at `lk.qrmenu.shared.model`. Cross-module access is service-to-service only. See the revised **ADR-0001** (previous content preserved under "Previous decision") and the updated CLAUDE.md "Backend structure" + `docs/architecture.md` §2 / §2.1.1 / §2.2. No answer required; recorded here so the override has an audit trail.

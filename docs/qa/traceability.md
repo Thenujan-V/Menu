@@ -25,14 +25,14 @@ may be corrected by the qa-engineer if the feature file changes.
 
 | Requirement ID | Feature file | Description | Test(s) | Status |
 |---|---|---|---|---|
-| F-AC1 | 01-foundation | `./mvnw verify` runs in CI with Testcontainers and passes | | NOT_IMPLEMENTED |
-| F-AC2 | 01-foundation | ArchUnit test fails if `menu` imports `order.infrastructure`, or a controller returns an entity | | NOT_IMPLEMENTED |
-| F-AC3 | 01-foundation | Calling a tenant-scoped repository without a tenant set throws `TenantNotResolvedException` | | NOT_IMPLEMENTED |
-| F-AC4 | 01-foundation | Outbox event in a rolled-back tx is never published; committed one is published exactly once even when relay restarts mid-batch | | NOT_IMPLEMENTED |
-| F-AC5 | 01-foundation | Image validator rejects >5 MB, SVG, PNG renamed .jpg, polyglot file; accepts jpeg/png/webp and strips EXIF | | NOT_IMPLEMENTED |
-| F-AC6 | 01-foundation | Rate limiter returns 429 with `Retry-After` after the configured limit | | NOT_IMPLEMENTED |
-| F-AC7 | 01-foundation | `/actuator/health` reports DOWN when MySQL is down | | NOT_IMPLEMENTED |
-| F-AC8 | 01-foundation | Storage contract test passes against LOCAL, S3 (MinIO) and AZURE_BLOB (Azurite); `../` path traversal is impossible | | NOT_IMPLEMENTED |
+| F-AC1 | 01-foundation | `./mvnw verify` runs in CI with Testcontainers and passes | `ApplicationContextIT#AC1_contextLoads_actuatorHealthIsUp` | FAILING — BUG-001 (pom.xml missing spring-boot-flyway; test @Disabled) |
+| F-AC2 | 01-foundation | ArchUnit test fails if `menu` imports `order.infrastructure`, or a controller returns an entity | `ModuleBoundariesTest` (unit suite) | COVERED |
+| F-AC3 | 01-foundation | Calling a tenant-scoped repository without a tenant set throws `TenantNotResolvedException` | `TenantEnforcementIT#AC3_noTenantSet_throwsTenantNotResolvedException; TenantEnforcementIT#AC3_tenantSet_insertAndLoadSucceed; TenantEnforcementIT#AC3_differentTenant_rowFilteredOut` | FAILING — BUG-001 (test @Disabled) |
+| F-AC4 | 01-foundation | Outbox event in a rolled-back tx is never published; committed one is published exactly once even when relay restarts mid-batch | `OutboxRelayIT#AC4a_rolledBackTx_noOutboxRowAndNothingPublished; OutboxRelayIT#AC4b_committedTx_publishedExactlyOnce; OutboxRelayIT#AC4c_relayCrashMidBatch_atLeastOnce_consumerDedup; OutboxRelayIT#AC4_multipleBatchEvents_allPublishedOnce` | FAILING — BUG-001 (test @Disabled) |
+| F-AC5 | 01-foundation | Image validator rejects >5 MB, SVG, PNG renamed .jpg, polyglot file; accepts jpeg/png/webp and strips EXIF | `ImageValidatorTest` (unit suite) | COVERED |
+| F-AC6 | 01-foundation | Rate limiter returns 429 with `Retry-After` after the configured limit | `RateLimitIT#AC6_rateLimitExceeded_returns429WithRetryAfterAndProblemDetail` | FAILING — BUG-001 (test @Disabled) |
+| F-AC7 | 01-foundation | `/actuator/health` reports DOWN when MySQL is down | `HealthCheckIT#AC7_mysqlDown_healthIsDown; HealthCheckIT#AC7_mysqlUp_healthIsUp` | FAILING — BUG-001 (test @Disabled) |
+| F-AC8 | 01-foundation | Storage contract test passes against LOCAL, S3 (MinIO) and AZURE_BLOB (Azurite); `../` path traversal is impossible | `LocalStorageContractIT` (7 tests PASSING); `AzureBlobStorageContractIT` (7 tests PASSING); `S3StorageContractIT` (7 tests @Disabled — BUG-002 Docker Hub auth) | PARTIAL |
 
 ---
 

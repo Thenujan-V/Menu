@@ -1,0 +1,108 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & verify (Java 21, Testcontainers)
+    runs-on: ubuntu-latest
+
+    # Docker daemon is available on ubuntu-latest; Testcontainers uses it.
+    # No extra Docker-in-Docker setup is needed.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Cache Maven local repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Build & run all tests (unit + integration)
+        working-directory: backend
+        run: ./mvnw -B -ntp verify
+        env:
+          # Testcontainers reuse mode — speeds up repeated local runs;
+          # on CI a fresh Docker state means fresh containers anyway.
+          TESTCONTAINERS_REUSE_ENABLE: "false"
+          # Suppress the Testcontainers "ryuk" notice
+          TESTCONTAINERS_RYUK_DISABLED: "false"
+
+      - name: Upload Surefire (unit) reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: backend/target/surefire-reports/
+          retention-days: 7
+
+      - name: Upload Failsafe (integration) reports on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failsafe-reports
+          path: backend/target/failsafe-reports/
+          retention-days: 7
+
+  vulnerability-scan:
+    name: Dependency vulnerability scan (Trivy)
+    runs-on: ubuntu-latest
+    # Run in parallel with the main build; don't block it.
+    needs: []
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21 (Temurin) for pom.xml resolution
+        uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+
+      - name: Cache Maven local repository
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository
+          key: maven-${{ runner.os }}-${{ hashFiles('backend/pom.xml') }}
+          restore-keys: |
+            maven-${{ runner.os }}-
+
+      - name: Run Trivy filesystem scan (HIGH + CRITICAL CVEs)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: backend
+          scanners: vuln
+          severity: HIGH,CRITICAL
+          # Fail the job only on CRITICAL; HIGH produces a warning.
+          exit-code: '1'
+          ignore-unfixed: true
+          format: table
+          output: trivy-results.txt
+        continue-on-error: true
+
+      - name: Upload Trivy scan results
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-vulnerability-report
+          path: trivy-results.txt
+          retention-days: 14

@@ -44,7 +44,7 @@ MVP = **one backend instance**, stateless-ready (no in-JVM locks for correctness
 
 ## 2. Module map
 
-Base package `lk.qrmenu`. One package per module. Inside each, strict layers: `api → application → domain → infrastructure`. Controllers never return entities; DTOs are Java records. Repositories are internal to the owning module and only invoked from that module's `application` layer. Cross-module calls go through the other module's public application-service interfaces (listed below) or through domain events on the outbox. ArchUnit will enforce these rules.
+Base package `lk.qrmenu`. One package per module. Inside each module, folders are the traditional Spring layout: `controller`, `service`, `repository`, `dto`, `exception`, `config` (binding from 2026-11-28, see ADR-0001). Controllers never return entities; DTOs are Java records. Spring Data repositories live only in `*.repository` and are only invoked from `*.service` (or `shared.service`). **All JPA entities for the whole backend live in `lk.qrmenu.shared.model`** — no module keeps its own entities. Cross-module calls go through the other module's `service` layer (listed below) or through domain events on the outbox. ArchUnit will enforce these rules.
 
 ```mermaid
 flowchart LR
@@ -116,19 +116,20 @@ All arrows point from caller to dependency. There are no back-edges; in particul
 Public services are the only API other modules may call. Each has a Java interface in the module's `application` package; the implementation is package-private.
 
 #### 2.1.1 `shared`
-Home for cross-cutting primitives — nothing domain-specific:
-- `TenantContext` (ThreadLocal + propagation helpers), `TenantIdResolver` (Hibernate 7 `CurrentTenantIdentifierResolver`), `@TenantId` discriminator wiring (D-22).
-- `SecurityConfig` (two filter chains, see §4), `JwtAuthenticationConverter`, `CustomerSessionAuthenticationFilter`, `RestaurantMembershipFilter`, `OrderingSubscriptionGuard` (D-13).
-- `ProblemDetailFactory` (RFC 9457 with `code`), `ApplicationException` base + stable error codes.
-- `OutboxEventPublisher` (writes to `outbox_event` in current tx), `OutboxRelay` (@Scheduled, `FOR UPDATE SKIP LOCKED`). (D-18)
-- `IdempotencyService` with `idempotency_key` table (rule 3).
-- `AuditLogger` writing to `audit_log`.
-- `PricingCalculator` (D-08) and `MoneyRounding` (HALF_UP, 2 dp).
-- `StorageService` port + LOCAL/S3/AZURE adapters (D-17), `ImageUploadValidator` (magic bytes, allow-list, 5 MB, re-encode, strip EXIF) (rule 9).
-- `RateLimitService` (Redis token bucket).
-- `NotificationPublisher` port (STOMP + Redis pub/sub implementation lives in `notification`).
+Home for cross-cutting primitives and the single JPA entity registry. Sub-packages:
 
-No business module may read/write `audit_log` or `outbox_event` directly — they go through `AuditLogger` and `OutboxEventPublisher`.
+- `shared.model` — **ALL JPA entities for the whole backend**: `AuditLog`, `OutboxEvent`, `IdempotencyRecord` today; `FoodItem`, `Order`, `OrderItem`, `Review`, `DiningSession`, etc. as they are added. Hibernate scans this package only. `@TenantId` discriminator wiring (D-22) is declared here.
+- `shared.tenancy` — `TenantContext` (ThreadLocal + propagation helpers), `TenantIdResolver` (Hibernate 7 `CurrentTenantIdentifierResolver`).
+- `shared.config` — `SecurityConfig` (two filter chains, see §4), Jackson, JPA, Redis, OpenAPI config beans.
+- `shared.web` — `JwtAuthenticationConverter`, `CustomerSessionAuthenticationFilter`, `RestaurantMembershipFilter`, `OrderingSubscriptionGuard` (D-13), global `@ControllerAdvice` for RFC 9457 errors.
+- `shared.exception` — `ProblemDetailFactory` (RFC 9457 with `code`), `ApplicationException` base + stable error codes.
+- `shared.service` — cross-cutting services: `OutboxWriter` (writes to `outbox_event` in current tx), `OutboxRelay` (@Scheduled, `FOR UPDATE SKIP LOCKED`, D-18), `IdempotencyService` (rule 3), `AuditService` (writes `audit_log`), `PricingCalculator` (D-08), `MoneyRounding` (HALF_UP, 2 dp), `NotificationPublisher` port (STOMP + Redis pub/sub implementation lives in `notification`).
+- `shared.repository` — cross-cutting Spring Data repositories for the entities in `shared.model` that are used by multiple modules (`OutboxEventRepository`, `IdempotencyRecordRepository`, `AuditLogRepository`).
+- `shared.storage` — `StorageService` port + LOCAL/S3/AZURE adapters (D-17), `ImageUploadValidator` (magic bytes, allow-list, 5 MB, re-encode, strip EXIF) (rule 9).
+- `shared.ratelimit` — `RateLimitService` (Redis token bucket).
+- `shared.controller` — cross-cutting controllers (e.g. `MediaController` serving signed `/media/{key}` URLs).
+
+No business module may read/write `audit_log` or `outbox_event` directly — they go through `AuditService` and `OutboxWriter`.
 
 #### 2.1.2 `auth`
 Thin orchestration over Keycloak. Owns `/api/auth/register` (D-20), `/api/me`, and staff management endpoints. Delegates login / logout / reset-password / verify-email to Keycloak flows (D-02, D-20). Wraps the Keycloak Admin REST API behind an `IdentityProviderClient` port (RestClient implementation) (D-02).
@@ -243,20 +244,28 @@ Public surface:
 
 ### 2.2 Internal layering rule
 
-Inside every module:
+Inside every module (traditional Spring layout, binding from 2026-11-28 per ADR-0001):
 
-- `api` — controllers (`@RestController`), request/response DTOs (Java records), request validation.
-- `application` — services, `@Transactional` boundaries, orchestration, cross-module calls, outbox publishing.
-- `domain` — JPA entities, value objects, domain rules, state machines.
-- `infrastructure` — Spring Data repositories, REST clients, adapters.
+- `controller` — `@RestController` classes and request/response validation. Returns DTOs only.
+- `service` — Spring services; owns `@Transactional` boundaries, orchestration, cross-module calls, outbox publishing, business rules (state machines, allocation algorithms, etc.).
+- `repository` — Spring Data repositories. Called only from `service` (same module) or from `shared.service`.
+- `dto` — Java records for request/response payloads. The only module-local type other modules may import (together with `service` interfaces).
+- `exception` — module-local exceptions (mapped to `ProblemDetail` by `shared.web` `@ControllerAdvice`).
+- `config` — module-local `@Configuration` beans.
 
-**Entities never leave controllers.** **DTOs are Java records** (CLAUDE.md). Optimistic `@Version` on mutable aggregates (orders, food items, reviews).
+**All JPA entities live in `lk.qrmenu.shared.model`** — a module never defines its own `@Entity`. **Entities never leave controllers.** **DTOs are Java records** (CLAUDE.md). Optimistic `@Version` on mutable aggregates (orders, food items, reviews) is declared on the entity in `shared.model`.
+
+Internal layer direction: `controller → service → repository`. `service` may also depend on `shared.*`. `repository` depends only on `shared.model` + Spring Data.
+
+Cross-module rule: a module reaches another module only through its `service` layer (and `dto` types exposed by that service). It must never import another module's `controller`, `repository` or module-local `exception`.
 
 ArchUnit rules (enforced in Phase 1):
-1. No class in `*.api` or `*.application` of module A imports from `*.domain` or `*.infrastructure` of module B.
-2. No class outside `*.application` calls repositories.
-3. No controller returns a `@Entity`.
-4. All repositories are invoked from within `@Transactional` methods.
+1. Classes in `*.controller` of module A must not import from any package of module B other than `B.service` and `B.dto`.
+2. No class outside `*.service` (and outside `shared.service`) calls Spring Data repositories.
+3. No controller returns a `@Entity` (anything under `lk.qrmenu.shared.model`).
+4. All repository calls occur inside `@Transactional` methods.
+5. No `@Entity` class exists outside `lk.qrmenu.shared.model`.
+6. No class outside `shared.service` / `shared.repository` writes to `AuditLog` or `OutboxEvent` directly — they go through `AuditService` / `OutboxWriter`.
 
 ---
 

@@ -37,14 +37,41 @@ Only edit files you own. To change another owner's files, report what you need i
 | `docs/decisions.md`, `docs/requirements.md`, `CLAUDE.md` | **the human only**. Agents may append to "New questions" in decisions.md |
 
 ## Backend structure (modular monolith; no microservices)
-Base package `lk.qrmenu` (rename once, early, if you like). One package per module:
-`shared` (errors, tenancy, security, audit, outbox, idempotency), `auth`, `tenant`, `restaurant`,
-`menu`, `table`, `dining` (dining + customer sessions), `cart`, `order`, `payment`, `review`,
-`notification`, `subscription`, `analytics`, `platformadmin`.
-Inside a module: `api` (controllers + DTOs) → `application` (services, transactions) →
-`domain` (entities, rules) → `infrastructure` (repositories, adapters).
-Modules talk to each other through `application` services or domain events, never by reaching
-into another module's repositories. ArchUnit enforces this.
+Base package `lk.qrmenu`. Still a modular monolith, one deployable, one logical DB.
+One package per module: `auth`, `tenant`, `restaurant`, `menu`, `table`,
+`dining` (dining + customer sessions), `cart`, `order`, `payment`, `review`,
+`notification`, `subscription`, `analytics`, `platformadmin`, plus `shared`.
+
+**Per-module folders (traditional Spring layout; binding from 2026-11-28):**
+each module has `controller`, `service`, `repository`, `dto`, `exception`, `config`.
+- Controllers live **only** in `*.controller`, services **only** in `*.service`,
+  Spring Data repositories **only** in `*.repository`, request/response DTOs **only** in
+  `*.dto` (Java records), module-local exceptions **only** in `*.exception`, Spring
+  `@Configuration` classes **only** in `*.config`.
+- Layer direction inside a module: `controller → service → repository`. `service` may
+  also depend on `shared.*`. `repository` depends only on `shared.model` + Spring Data.
+- Controllers return DTOs (records), never entities.
+
+**Shared package (`lk.qrmenu.shared`):**
+- `shared.model` — **ALL JPA entities for the whole backend live here** (single entity
+  registry). `AuditLog`, `OutboxEvent`, `IdempotencyRecord` today; `FoodItem`, `Order`,
+  `OrderItem`, `Review`, `DiningSession`, etc. as they are added. No module keeps its own
+  entities; every module imports the entities it uses from `shared.model`.
+- `shared.config`, `shared.exception`, `shared.ratelimit`, `shared.storage`,
+  `shared.tenancy`, `shared.web`.
+- `shared.controller` — cross-cutting controllers (e.g. `MediaController`).
+- `shared.service` — cross-cutting services (e.g. `AuditService`, `OutboxWriter`,
+  `OutboxRelay`, `IdempotencyService`, `PricingCalculator`).
+- `shared.repository` — cross-cutting Spring Data repositories (outbox, idempotency,
+  audit log).
+
+**Cross-module rule:** a module reaches another module **only through its `service`
+layer**. Never import another module's `controller`, `repository`, `dto` or
+module-local `exception`. Cross-aggregate side effects use domain events through the
+outbox, not direct writes. ArchUnit enforces this (rules owned by qa-engineer).
+
+**No in-JVM locks for correctness, no sticky-session assumptions.** The monolith must
+run as N instances with no code change (D-16, D-18). See ADR-0001.
 
 ## Non-negotiable rules (from SRS §13 and §16)
 1. Every tenant-owned row has `restaurant_id`, and every query is tenant-scoped (D-22).

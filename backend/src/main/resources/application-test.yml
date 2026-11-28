@@ -1,0 +1,41 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:qrmenu-test;MODE=MySQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1
+    driver-class-name: org.h2.Driver
+    username: sa
+    password: ""
+  jpa:
+    hibernate:
+      ddl-auto: none
+    database-platform: org.hibernate.dialect.H2Dialect
+  flyway:
+    enabled: false
+  data:
+    redis:
+      host: localhost
+      port: 6379
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://localhost/realms/test
+
+app:
+  security:
+    oauth2-enabled: false
+  outbox:
+    enabled: false
+    poll-interval-ms: 100000
+  storage:
+    provider: LOCAL
+    local:
+      root: ./target/test-storage
+    signature-secret: test-secret
+  ratelimit:
+    enabled: false
+    policies:
+      default: { limit: 10, period-seconds: 1 }
+
+logging:
+  level:
+    lk.qrmenu: DEBUG

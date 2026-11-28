@@ -1,0 +1,17 @@
+# Secrets — never commit
+infra/.env
+
+# Maven build output
+backend/target/
+
+# IDE
+.idea/
+*.iml
+.vscode/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Testcontainers local properties
+.testcontainers.properties

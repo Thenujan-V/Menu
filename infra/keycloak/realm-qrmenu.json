@@ -1,0 +1,180 @@
+{
+  "realm": "qrmenu",
+  "enabled": true,
+  "displayName": "QR Menu SaaS",
+  "displayNameHtml": "<b>QR Menu</b>",
+
+  "sslRequired": "external",
+  "registrationAllowed": false,
+  "registrationEmailAsUsername": true,
+  "rememberMe": false,
+  "verifyEmail": true,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
+  "editUsernameAllowed": false,
+
+  "accessTokenLifespan": 300,
+  "accessTokenLifespanForImplicitFlow": 900,
+  "ssoSessionIdleTimeout": 1800,
+  "ssoSessionMaxLifespan": 36000,
+  "refreshTokenMaxReuse": 0,
+
+  "passwordPolicy": "length(12) and upperCase(1) and lowerCase(1) and digits(1) and specialChars(1) and notUsername(undefined) and notEmail(undefined)",
+
+  "bruteForceProtected": true,
+  "permanentLockout": false,
+  "maxFailureWaitSeconds": 900,
+  "minimumQuickLoginWaitSeconds": 60,
+  "waitIncrementSeconds": 60,
+  "quickLoginCheckMilliSeconds": 1000,
+  "maxDeltaTimeSeconds": 43200,
+  "failureFactor": 5,
+
+  "smtpServer": {
+    "host": "mailpit",
+    "port": "1025",
+    "from": "noreply@qrmenu.local",
+    "fromDisplayName": "QR Menu",
+    "envelopeFrom": "",
+    "ssl": "false",
+    "starttls": "false",
+    "auth": "false"
+  },
+
+  "roles": {
+    "realm": [
+      {
+        "name": "PLATFORM_ADMIN",
+        "description": "Platform-wide administrator. Cross-tenant access.",
+        "composite": false
+      },
+      {
+        "name": "OWNER",
+        "description": "Restaurant owner — stored in app DB on RestaurantUser, mirrored here for reference.",
+        "composite": false
+      },
+      {
+        "name": "MANAGER",
+        "description": "Restaurant manager.",
+        "composite": false
+      },
+      {
+        "name": "CASHIER",
+        "description": "Cashier.",
+        "composite": false
+      },
+      {
+        "name": "KITCHEN",
+        "description": "Kitchen display.",
+        "composite": false
+      }
+    ]
+  },
+
+  "clients": [
+    {
+      "clientId": "qrmenu-backend",
+      "name": "QR Menu Backend Service",
+      "description": "Confidential client used by the backend for Keycloak Admin REST API calls (D-02). Service account only — no user login.",
+      "enabled": true,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "changeme_backend_secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true,
+      "authorizationServicesEnabled": false,
+      "publicClient": false,
+      "protocol": "openid-connect",
+      "fullScopeAllowed": false,
+      "attributes": {
+        "access.token.lifespan": "300"
+      }
+    },
+    {
+      "clientId": "qrmenu-web",
+      "name": "QR Menu Staff SPA",
+      "description": "Public PKCE client for the future staff/admin SPA. Authorization Code + PKCE only. No password grant (OAuth 2.1).",
+      "enabled": true,
+      "clientAuthenticatorType": "client-secret",
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": false,
+      "publicClient": true,
+      "protocol": "openid-connect",
+      "redirectUris": [
+        "http://localhost:3000/*",
+        "http://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "http://localhost:3000",
+        "http://localhost:5173"
+      ],
+      "fullScopeAllowed": false,
+      "attributes": {
+        "pkce.code.challenge.method": "S256"
+      }
+    },
+    {
+      "clientId": "qrmenu-test",
+      "name": "QR Menu Test Client",
+      "description": "DEV / TEST ONLY. Direct-access grants enabled for Testcontainers integration tests. MUST NOT exist in the production realm.",
+      "enabled": true,
+      "clientAuthenticatorType": "client-secret",
+      "secret": "changeme_test_secret",
+      "standardFlowEnabled": false,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "serviceAccountsEnabled": false,
+      "publicClient": false,
+      "protocol": "openid-connect",
+      "fullScopeAllowed": true,
+      "attributes": {
+        "access.token.lifespan": "600"
+      }
+    }
+  ],
+
+  "scopeMappings": [],
+
+  "clientScopeMappings": {},
+
+  "users": [
+    {
+      "username": "platform-admin-dev",
+      "email": "platform-admin@qrmenu.local",
+      "firstName": "Platform",
+      "lastName": "Admin",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "PlatformAdmin123!",
+          "temporary": false
+        }
+      ],
+      "realmRoles": ["PLATFORM_ADMIN"],
+      "attributes": {
+        "note": ["Seeded dev-only platform admin. Remove before production."]
+      }
+    },
+    {
+      "username": "service-account-qrmenu-backend",
+      "enabled": true,
+      "serviceAccountClientId": "qrmenu-backend",
+      "clientRoles": {
+        "realm-management": ["manage-users", "view-users"]
+      }
+    }
+  ],
+
+  "eventsEnabled": false,
+  "adminEventsEnabled": true,
+  "adminEventsDetailsEnabled": true,
+
+  "internationalizationEnabled": false,
+  "defaultLocale": "en"
+}
