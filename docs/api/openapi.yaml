@@ -487,6 +487,284 @@ paths:
       responses:
         "204": { description: Deleted }
 
+  # ----- Restaurant profile (Phase 3, feature 03) -----
+  # Phase 3 implements the owner self-service profile under `/api/restaurants/me`
+  # (plural + /me). The earlier `/api/restaurant/*` draft block above is kept for
+  # reference but is superseded by these endpoints. All require JWT + X-Restaurant-Id
+  # resolved to an ACTIVE RestaurantUser membership (StaffMembershipFilter).
+  /api/restaurants/me:
+    get:
+      tags: [Restaurant]
+      operationId: getMyRestaurantProfile
+      summary: Get the active restaurant's profile (staff, any role)
+      x-requirements: [RE-01, RE-02, RE-05, RE-06, RE-07, RE-08, RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Restaurant profile
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantProfileResponse" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      tags: [Restaurant]
+      operationId: updateMyRestaurantProfile
+      summary: Update restaurant profile fields (OWNER/MANAGER, audited)
+      description: |
+        Partial update — any null field is left unchanged. Slug is NOT updated here
+        (see `PUT /api/restaurants/me/slug`). Optional `version` in the body enables
+        the SEC-P3-02 optimistic-locking round-trip; a mismatch against the row's
+        `@Version` returns 409 `CONCURRENT_UPDATE`.
+      x-requirements: [RE-02, RE-03, RE-05, RE-06, RE-07, RE-08]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RestaurantProfileUpdateRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantProfileResponse" }
+        "403":
+          description: Caller is not OWNER/MANAGER (`ROLE_INSUFFICIENT`) or wrong tenant (`TENANT_MISMATCH`)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "409":
+          description: Optimistic lock mismatch (`CONCURRENT_UPDATE`)
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "422": { $ref: "#/components/responses/ValidationFailed" }
+
+  /api/restaurants/me/logo:
+    post:
+      tags: [Restaurant]
+      operationId: uploadMyRestaurantLogo
+      summary: Upload a new logo image (OWNER/MANAGER)
+      description: |
+        Multipart upload. Image validator enforces magic-byte allow-list
+        (jpeg/png/webp), max 5 MB, strips EXIF and re-encodes. Replacing an
+        existing logo schedules the old object for async deletion (AC2).
+      x-requirements: [RE-02, RE-03]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: JPEG/PNG/WEBP, max 5 MB
+      responses:
+        "200":
+          description: Uploaded. `logoUrl` is populated, `coverUrl` is null.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantImageResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/UploadRejected" }
+        "415": { $ref: "#/components/responses/UploadRejected" }
+
+  /api/restaurants/me/cover:
+    post:
+      tags: [Restaurant]
+      operationId: uploadMyRestaurantCover
+      summary: Upload a new cover image (OWNER/MANAGER)
+      x-requirements: [RE-02, RE-04]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+                  description: JPEG/PNG/WEBP, max 5 MB
+      responses:
+        "200":
+          description: Uploaded. `coverUrl` is populated, `logoUrl` is null.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RestaurantImageResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "413": { $ref: "#/components/responses/UploadRejected" }
+        "415": { $ref: "#/components/responses/UploadRejected" }
+
+  /api/restaurants/me/opening-hours:
+    get:
+      tags: [Restaurant]
+      operationId: getMyOpeningHours
+      summary: List opening-hour rows (staff, any role)
+      x-requirements: [RE-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Hours, ordered by (dayOfWeek, opensAt)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OpeningHoursResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    put:
+      tags: [Restaurant]
+      operationId: replaceMyOpeningHours
+      summary: Replace all opening-hour rows (OWNER/MANAGER, AC5)
+      description: |
+        Replace-all semantics. Multiple intervals per weekday are allowed.
+        A row with `closed=true` must be the only row for that weekday and must
+        carry neither `opensAt` nor `closesAt`. Overlap or end-before-start
+        without `crossesMidnight=true` → 422 `OPENING_HOURS_INVALID`.
+      x-requirements: [RE-05]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OpeningHoursRequest" }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OpeningHoursResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422":
+          description: |
+            Validation failure. `code` is `OPENING_HOURS_INVALID` for business-rule
+            violations (overlap, end-before-start without crossesMidnight, closed-day
+            exclusivity) or `VALIDATION_FAILED` for shape/bean-validation failures.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/restaurants/me/slug:
+    put:
+      tags: [Restaurant]
+      operationId: changeMySlug
+      summary: Change the public slug (OWNER/MANAGER, RE-09, D-06)
+      description: |
+        Old slug is appended to `restaurant_slug_history` for redirect lookups.
+        QR codes are not affected (D-06). Optional `version` in the body enables
+        the SEC-P3-02 optimistic-locking round-trip.
+      x-requirements: [RE-09]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/SlugChangeRequest" }
+      responses:
+        "200":
+          description: Slug rotated
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SlugChangeResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409":
+          description: |
+            Conflict. `code` is `SLUG_IN_USE` when the new slug is already in use
+            (current or history) or `CONCURRENT_UPDATE` on optimistic-lock mismatch.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+        "422":
+          description: |
+            `code` is `SLUG_RESERVED` when the new slug matches a reserved word
+            (admin, api, www, media, public, platform, health, actuator, assets),
+            or `VALIDATION_FAILED` for shape/pattern failures.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/ProblemDetail" }
+
+  /api/restaurants/me/publish:
+    post:
+      tags: [Restaurant]
+      operationId: publishMyRestaurant
+      summary: Publish the restaurant (OWNER/MANAGER, RE-10)
+      description: |
+        Succeeds only when the profile is complete and (future, feature 04) there is
+        at least one active category with at least one available item. Otherwise
+        returns 422 `PUBLISH_REQUIREMENTS_NOT_MET` with a `missing` list.
+      x-requirements: [RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Published
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublishResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422":
+          description: Publish refused. `code=PUBLISH_REQUIREMENTS_NOT_MET`, body carries `missing[]`.
+          content:
+            application/problem+json:
+              schema: { $ref: "#/components/schemas/PublishProblemDetail" }
+
+  /api/restaurants/me/unpublish:
+    post:
+      tags: [Restaurant]
+      operationId: unpublishMyRestaurant
+      summary: Unpublish the restaurant (OWNER/MANAGER, RE-10)
+      x-requirements: [RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Unpublished
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PublishResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/restaurants/me/preview:
+    get:
+      tags: [Restaurant]
+      operationId: previewMyRestaurant
+      summary: Staff-authenticated preview of the public menu (staff, any role)
+      description: |
+        Returns the public-profile projection even while unpublished. In Phase 3 the
+        menu section is a stub (`hasMenu=false`); feature 04 fills it in.
+      x-requirements: [RE-10]
+      security: [{ keycloakJwt: [] }]
+      parameters:
+        - $ref: "#/components/parameters/XRestaurantId"
+      responses:
+        "200":
+          description: Preview
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/PreviewResponse" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
   # ----- Menu management -----
   /api/menu/categories:
     get:
@@ -2676,6 +2954,12 @@ components:
               - `RESTAURANT_SUSPENDED`
               - `RESTAURANT_NOT_PUBLISHED`
               - `UPSTREAM_UNAVAILABLE`
+              - `CONCURRENT_UPDATE` (Phase 3: body-level @Version mismatch on restaurant profile/slug)
+              - `SLUG_IN_USE` (Phase 3: new slug matches current slug or history)
+              - `SLUG_RESERVED` (Phase 3: new slug matches a reserved word)
+              - `OPENING_HOURS_INVALID` (Phase 3: overlap, end-before-start, or closed-day exclusivity)
+              - `PUBLISH_REQUIREMENTS_NOT_MET` (Phase 3: body includes `missing: string[]`)
+              - `TENANT_NOT_RESOLVED` (Phase 3: `X-Restaurant-Id` header missing)
         errors:
           type: array
           description: Field-level validation errors (populated for VALIDATION_FAILED)
@@ -2864,6 +3148,182 @@ components:
         bytes: { type: integer }
         contentType: { type: string }
         isPrimary: { type: boolean }
+
+    # --- Restaurant profile (Phase 3, feature 03) ---
+    RestaurantProfileResponse:
+      type: object
+      description: |
+        Response for `GET /api/restaurants/me` (and mutating endpoints that return
+        the profile). Mirrors the `restaurants` row, minus storage secrets: the URL
+        fields are short-lived signed URLs rendered by the storage service.
+      required:
+        [publicId, slug, name, currency, language, timezone,
+         serviceChargeEnabled, serviceChargeRate, taxEnabled, taxRate, taxLabel,
+         maxPartiesPerTable, orderingEnabled, allowOrdersWhenClosed, published,
+         status, createdAt, updatedAt, version]
+      properties:
+        publicId: { type: string, format: ulid }
+        slug: { type: string, pattern: "^[a-z0-9-]+$" }
+        name: { type: string, maxLength: 160 }
+        description: { type: string, nullable: true }
+        address: { type: string, nullable: true, maxLength: 500 }
+        phone: { type: string, nullable: true, maxLength: 32 }
+        email: { type: string, nullable: true, format: email }
+        currency: { type: string, pattern: "^[A-Z]{3}$", example: LKR }
+        language: { type: string, example: en, maxLength: 16 }
+        timezone: { type: string, example: Asia/Colombo }
+        logoUrl: { type: string, nullable: true, description: Short-lived signed URL }
+        coverUrl: { type: string, nullable: true, description: Short-lived signed URL }
+        serviceChargeEnabled: { type: boolean }
+        serviceChargeRate: { $ref: "#/components/schemas/Percent" }
+        taxEnabled: { type: boolean }
+        taxRate: { $ref: "#/components/schemas/Percent" }
+        taxLabel: { type: string, maxLength: 40 }
+        maxPartiesPerTable: { type: integer, minimum: 1, maximum: 50 }
+        orderingEnabled: { type: boolean }
+        allowOrdersWhenClosed: { type: boolean }
+        published: { type: boolean }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        status: { type: string, enum: [ACTIVE, SUSPENDED, DELETED] }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }
+        version: { type: integer, format: int64, description: Optimistic-lock version (SEC-P3-02) }
+
+    RestaurantProfileUpdateRequest:
+      type: object
+      description: |
+        Partial update — every field is optional; null means "leave unchanged". The
+        optional `version` field drives the SEC-P3-02 optimistic-locking round-trip.
+      properties:
+        version:
+          type: integer
+          format: int64
+          nullable: true
+          description: |
+            Current version seen by the client. When present the server rejects stale
+            payloads with 409 `CONCURRENT_UPDATE`. Hibernate's server-side `@Version`
+            still applies when null.
+        name: { type: string, maxLength: 160 }
+        description: { type: string }
+        address: { type: string, maxLength: 500 }
+        phone: { type: string, maxLength: 32 }
+        email: { type: string, format: email, maxLength: 255 }
+        currency: { type: string, pattern: "^[A-Z]{3}$", description: ISO 4217 3-letter upper }
+        language: { type: string, maxLength: 16 }
+        timezone: { type: string, maxLength: 64, description: IANA zone id (validated with ZoneId.of) }
+        serviceChargeEnabled: { type: boolean }
+        serviceChargeRate: { $ref: "#/components/schemas/Percent" }
+        taxEnabled: { type: boolean }
+        taxRate: { $ref: "#/components/schemas/Percent" }
+        taxLabel: { type: string, maxLength: 40 }
+        maxPartiesPerTable: { type: integer, minimum: 1, maximum: 50 }
+        orderingEnabled: { type: boolean }
+        allowOrdersWhenClosed: { type: boolean }
+
+    RestaurantImageResponse:
+      type: object
+      description: |
+        Response for logo/cover upload. Exactly one of `logoUrl` / `coverUrl` is
+        populated — the one matching `kind`. The raw storage key is intentionally
+        never exposed.
+      required: [kind, provider, bytes, contentType]
+      properties:
+        kind: { type: string, enum: [LOGO, COVER] }
+        provider: { type: string, enum: [LOCAL, S3, AZURE_BLOB] }
+        logoUrl: { type: string, nullable: true, description: Signed short-lived URL when kind=LOGO }
+        coverUrl: { type: string, nullable: true, description: Signed short-lived URL when kind=COVER }
+        bytes: { type: integer, format: int64, minimum: 0 }
+        contentType: { type: string, example: image/jpeg }
+
+    OpeningHoursDay:
+      type: object
+      description: |
+        A single interval on one weekday. Multiple rows per weekday are allowed.
+        If `closed=true` this row must be the ONLY entry for that `dayOfWeek` and
+        must omit `opensAt` / `closesAt`. If the interval crosses midnight,
+        `crossesMidnight` must be true (otherwise end > start is required).
+      required: [dayOfWeek]
+      properties:
+        dayOfWeek: { type: integer, minimum: 1, maximum: 7, description: 1=Mon..7=Sun (ISO) }
+        opensAt: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$", nullable: true }
+        closesAt: { type: string, pattern: "^[0-2][0-9]:[0-5][0-9]$", nullable: true }
+        crossesMidnight: { type: boolean, default: false, nullable: true }
+        closed: { type: boolean, default: false, nullable: true }
+
+    OpeningHoursRequest:
+      type: object
+      required: [hours]
+      properties:
+        hours:
+          type: array
+          items: { $ref: "#/components/schemas/OpeningHoursDay" }
+
+    OpeningHoursResponse:
+      type: object
+      required: [hours]
+      properties:
+        hours:
+          type: array
+          description: Rows in (dayOfWeek, opensAt) order
+          items: { $ref: "#/components/schemas/OpeningHoursDay" }
+
+    SlugChangeRequest:
+      type: object
+      required: [slug]
+      properties:
+        version:
+          type: integer
+          format: int64
+          nullable: true
+          description: Optional optimistic-lock version (SEC-P3-02).
+        slug:
+          type: string
+          minLength: 3
+          maxLength: 60
+          pattern: "^[a-z0-9-]+$"
+          description: Lowercase alphanumeric + hyphen. Reserved words rejected with 422 `SLUG_RESERVED`.
+
+    SlugChangeResponse:
+      type: object
+      required: [slug, previousSlug]
+      properties:
+        slug: { type: string, description: The new current slug }
+        previousSlug: { type: string, description: The slug just rotated into history }
+
+    PublishResponse:
+      type: object
+      required: [published, missing]
+      properties:
+        published: { type: boolean }
+        publishedAt: { type: string, format: date-time, nullable: true }
+        missing:
+          type: array
+          description: Empty on success. On refusal, the fields/resources still required.
+          items: { type: string, example: logo }
+
+    PublishProblemDetail:
+      description: |
+        `ProblemDetail` variant returned by `POST /api/restaurants/me/publish` when
+        `code=PUBLISH_REQUIREMENTS_NOT_MET`. Adds a `missing` array naming the
+        unmet requirements (e.g. `logo`, `cover`, `openingHours`, `profile.name`).
+      allOf:
+        - $ref: "#/components/schemas/ProblemDetail"
+        - type: object
+          required: [missing]
+          properties:
+            missing:
+              type: array
+              items: { type: string }
+
+    PreviewResponse:
+      type: object
+      required: [profile, hasMenu, notes]
+      properties:
+        profile: { $ref: "#/components/schemas/RestaurantProfileResponse" }
+        hasMenu: { type: boolean, description: False in Phase 3 (menu stub, filled by feature 04) }
+        notes:
+          type: array
+          items: { type: string, example: unpublished }
 
     # --- Menu ---
     MenuCategory:
