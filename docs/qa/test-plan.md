@@ -324,6 +324,91 @@ This test plan is itself the Phase 0 QA deliverable. The phase 0 gate requires:
 
 ---
 
+## 9. Phase 3 test scenarios — Restaurant profile & branding
+
+**Feature file:** `docs/features/03-restaurant-profile.md`
+**Test classes:** `RestaurantProfileIT`, `RestaurantProfileSecurityTest`
+**All tests are `@Tag("pending")` until Phase 3 endpoints are implemented.**
+
+### 9.1 Role enforcement (AC1, RE-02)
+- CASHIER calling `PUT /api/restaurants/me` returns `403 ROLE_INSUFFICIENT`.
+- KITCHEN calling `PUT /api/restaurants/me` returns `403 ROLE_INSUFFICIENT`.
+- OWNER and MANAGER calling `PUT /api/restaurants/me` succeeds with `200`.
+- Each successful `PUT` writes an `audit_log` row with `actor_user_id` populated and
+  changed fields in `metadata`.
+
+### 9.2 Image validation for logo and cover (AC2, RE-03/04)
+- `POST /api/restaurants/me/logo` with non-image bytes returns `422`.
+- `POST /api/restaurants/me/logo` with file > 5 MB returns `422`.
+- `POST /api/restaurants/me/logo` with a valid JPEG returns `200` with `logoUrl`.
+- `POST /api/restaurants/me/cover` when a previous cover exists: an `outbox_event` row
+  with `event_type = STORAGE_OBJECT_DELETE` and the old key in payload is emitted within
+  the same DB transaction; the new URL is served immediately.
+
+### 9.3 Slug validation and redirect (AC3, RE-09)
+- Slug with < 3 chars returns `422 SLUG_INVALID`.
+- Slug with > 60 chars returns `422 SLUG_INVALID`.
+- Slug with uppercase letters returns `422 SLUG_INVALID`.
+- Slug with non-`[a-z0-9-]` chars returns `422 SLUG_INVALID`.
+- Slug matching another restaurant's current slug returns `409 SLUG_IN_USE`.
+- Reserved slugs (`admin`, `api`, `www`) return `422 SLUG_RESERVED`.
+- After rename, old slug appears in `restaurant_slug_history`; calling the slug-resolver
+  endpoint returns a 301 redirect or redirect DTO pointing to the new slug.
+- Retired slug cannot be claimed by another restaurant (409 from history UNIQUE).
+
+### 9.4 Publish requirements (AC4, RE-10)
+- `POST /api/restaurants/me/publish` without logo returns `422 PUBLISH_REQUIREMENTS_NOT_MET`
+  with `missing: ["logo"]`.
+- `POST /api/restaurants/me/publish` without opening hours returns `422 PUBLISH_REQUIREMENTS_NOT_MET`
+  with `missing: ["openingHours"]`.
+- Unpublished restaurant slug → public API returns non-200 (deferred to Phase 5 when
+  `GET /api/public/restaurants/{slug}/menu` is wired).
+
+### 9.5 Opening hours validation (AC5, RE-05)
+- Overlapping ranges on the same day return `422`.
+- `closes_at < opens_at` without `crossesMidnight=true` returns `422`.
+- `closed=true` with non-midnight time ranges returns `422`.
+- Valid multi-range day (e.g. 11:00–14:00 and 18:00–22:00) is accepted and persisted.
+- Cross-midnight range with `crossesMidnight=true` is accepted.
+
+### 9.6 Service charge / tax toggle (AC7, RE-08)
+- Disabling service charge via `PUT /api/restaurants/me` sets `service_charge_enabled=0`
+  in DB; `tax_enabled` and `tax_rate` are unchanged.
+- The toggle writes an `audit_log` row (D-08).
+- Snapshot invariance for prior orders is a Phase 6 assertion (orders not yet persistable).
+
+### 9.7 Cross-tenant security (AC6, D-22)
+- Restaurant B's owner using `X-Restaurant-Id: <A's public ID>` is rejected with `403
+  TENANT_MISMATCH` on every mutation endpoint (`GET/PUT /api/restaurants/me`,
+  `PUT /api/restaurants/me/opening-hours`, `PUT /api/restaurants/me/slug`,
+  `POST /api/restaurants/me/publish`).
+- Error response body must not contain Restaurant A's name or internal ID.
+- CASHIER using Restaurant B's `X-Restaurant-Id` returns `403 TENANT_MISMATCH` (no
+  membership in B).
+- Unauthenticated requests return `401`.
+
+### 9.8 DB-level constraint regression (from docs/db/handoff-phase-03.md §6)
+These tests exercise MySQL CHECK constraints directly via JDBC (no HTTP layer):
+- `service_charge_rate > 100` violates CHECK.
+- `published=1` with `published_at=NULL` violates CHECK.
+- `logo_storage_provider NOT NULL` with `logo_storage_key=NULL` violates CHECK.
+- `restaurant_opening_hours.day_of_week = 0` or `= 8` violates CHECK.
+- `max_parties_per_table = 0` violates CHECK.
+- `restaurant_slug_history` UNIQUE(slug) prevents two restaurants claiming the same old slug.
+
+### 9.9 Deferred assertions
+- **RE-10 public API 404**: The assertion that `GET /api/public/restaurants/{slug}/menu` returns
+  `404` for an unpublished restaurant is deferred to Phase 5 when the public menu endpoint
+  exists. Tracked in traceability as `NOT_IMPLEMENTED` for RE-10 (public-API part).
+- **RE-08 order snapshot invariance**: Asserting that existing persisted `OrderSnapshot`
+  rows are not mutated when service-charge settings change is deferred to Phase 6
+  (orders not persistable in Phase 3). Tracked under `NNR-04c` and `OR-11`.
+- **RE-01 / RE-06 / RE-07**: Full CRUD test for `GET /api/restaurants/me` including
+  all profile fields (currency, language) will be added when backend-engineer completes
+  the GET endpoint. Tracked as `NOT_IMPLEMENTED`.
+
+---
+
 ## Appendix A — Test directory structure (target, Phase 1+)
 
 ```

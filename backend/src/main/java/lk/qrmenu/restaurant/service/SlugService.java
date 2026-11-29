@@ -1,0 +1,130 @@
+package lk.qrmenu.restaurant.service;
+
+import lk.qrmenu.restaurant.config.ReservedSlugs;
+import lk.qrmenu.restaurant.dto.SlugChangeResponse;
+import lk.qrmenu.restaurant.exception.SlugInUseException;
+import lk.qrmenu.restaurant.exception.SlugReservedException;
+import lk.qrmenu.restaurant.repository.RestaurantRepository;
+import lk.qrmenu.restaurant.repository.RestaurantSlugHistoryRepository;
+import lk.qrmenu.shared.exception.AppException;
+import lk.qrmenu.shared.exception.ErrorCode;
+import lk.qrmenu.shared.model.Restaurant;
+import lk.qrmenu.shared.model.RestaurantSlugHistory;
+import lk.qrmenu.shared.service.AuditService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpStatus;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+import java.util.Locale;
+import java.util.Optional;
+import java.util.regex.Pattern;
+
+/**
+ * Slug change + resolution service (RE-09, D-06).
+ *
+ * <p>Normalisation: trim + lowercase. Validation regex is {@code ^[a-z0-9-]{3,60}$}.
+ * Reserved words are rejected via {@link ReservedSlugs}. Uniqueness is DB-backed through
+ * {@code UNIQUE(slug)} on both {@code restaurants} and {@code restaurant_slug_history}; a
+ * {@link DataIntegrityViolationException} is caught and remapped to {@link SlugInUseException}.
+ */
+@Service
+public class SlugService {
+
+    private static final Logger log = LoggerFactory.getLogger(SlugService.class);
+    public static final Pattern SLUG_PATTERN = Pattern.compile("^[a-z0-9-]{3,60}$");
+
+    private final RestaurantRepository restaurantRepository;
+    private final RestaurantSlugHistoryRepository historyRepository;
+    private final ReservedSlugs reservedSlugs;
+    private final AuditService auditService;
+
+    public SlugService(RestaurantRepository restaurantRepository,
+                       RestaurantSlugHistoryRepository historyRepository,
+                       ReservedSlugs reservedSlugs,
+                       AuditService auditService) {
+        this.restaurantRepository = restaurantRepository;
+        this.historyRepository = historyRepository;
+        this.reservedSlugs = reservedSlugs;
+        this.auditService = auditService;
+    }
+
+    /**
+     * Normalise + validate a candidate slug. Throws on failure; returns the normalised form
+     * on success. Pure function — safe to use from unit tests.
+     */
+    public String normaliseAndValidate(String raw) {
+        if (raw == null) {
+            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.BAD_REQUEST, "slug required");
+        }
+        String n = raw.trim().toLowerCase(Locale.ROOT);
+        if (!SLUG_PATTERN.matcher(n).matches()) {
+            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.BAD_REQUEST,
+                    "slug must match " + SLUG_PATTERN.pattern());
+        }
+        if (reservedSlugs.isReserved(n)) {
+            throw new SlugReservedException(n);
+        }
+        return n;
+    }
+
+    /**
+     * Rename a restaurant's slug. Same-transaction: insert old slug into history, update the
+     * restaurant row. DB uniqueness catches cross-tenant conflicts. Audited.
+     */
+    @Transactional
+    public SlugChangeResponse changeSlug(Long restaurantId, Long actorUserId, String rawNewSlug) {
+        String newSlug = normaliseAndValidate(rawNewSlug);
+
+        Restaurant restaurant = restaurantRepository.findById(restaurantId)
+                .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
+                        HttpStatus.NOT_FOUND, "Restaurant not found"));
+
+        String oldSlug = restaurant.getSlug();
+        if (newSlug.equals(oldSlug)) {
+            // No-op — still return 200 with same values. Not audited.
+            return new SlugChangeResponse(oldSlug, null);
+        }
+
+        // Pre-flight checks (cheaper, nicer error messages). Not authoritative — the UNIQUEs are.
+        if (restaurantRepository.existsBySlug(newSlug) || historyRepository.existsBySlug(newSlug)) {
+            throw new SlugInUseException(newSlug);
+        }
+
+        try {
+            historyRepository.save(RestaurantSlugHistory.create(restaurantId, oldSlug));
+            restaurant.setSlug(newSlug);
+            restaurantRepository.save(restaurant);
+        } catch (DataIntegrityViolationException dive) {
+            // DB caught the race: either `restaurants.slug` or `history.slug` UNIQUE tripped.
+            log.info("slug-rename conflict restaurantId={} newSlug={}", restaurantId, newSlug);
+            throw new SlugInUseException(newSlug);
+        }
+
+        auditService.record(restaurantId, actorUserId, "STAFF",
+                "RESTAURANT_SLUG_CHANGED", "RESTAURANT", restaurantId,
+                "{\"from\":\"" + oldSlug + "\",\"to\":\"" + newSlug + "\"}");
+
+        log.info("slug-changed restaurantId={} from={} to={}", restaurantId, oldSlug, newSlug);
+        return new SlugChangeResponse(newSlug, oldSlug);
+    }
+
+    /**
+     * Resolve a URL slug (current or historical) to a restaurant. Caller is expected to
+     * handle the "redirect to current" case by comparing {@link Restaurant#getSlug()} with
+     * the input. Cross-tenant: uses the native-query path on the history table.
+     */
+    @Transactional(readOnly = true)
+    public Optional<Restaurant> resolveSlug(String rawSlug) {
+        if (rawSlug == null || rawSlug.isBlank()) return Optional.empty();
+        String s = rawSlug.trim().toLowerCase(Locale.ROOT);
+
+        Optional<Restaurant> current = restaurantRepository.findBySlug(s);
+        if (current.isPresent()) return current;
+
+        return historyRepository.findBySlugAnyTenant(s)
+                .flatMap(h -> restaurantRepository.findById(h.getRestaurantId()));
+    }
+}

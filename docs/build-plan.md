@@ -1,6 +1,6 @@
 # Build Plan (backend first)
 
-**Current phase:** `1` ← the human updates this line when a phase is approved.
+**Current phase:** `3` ← the human updates this line when a phase is approved.
 
 Rule: phases run in order (SRS §15 dependency order). Inside a phase, agents may run in
 parallel only on **different files**. No phase starts until the previous one has passed its gate.

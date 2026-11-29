@@ -374,7 +374,17 @@ erDiagram
   }
 ```
 
-### 7.1 `restaurant` (RE-01..RE-10, D-05, D-08, D-11, D-24)
+### 7.1 `restaurants` (RE-01..RE-10, D-05, D-08, D-11, D-24)
+
+Applied as `restaurants` (plural) across migrations V5 (lean shell), V7 (Phase 3 profile +
+branding + charges + publication columns). The DDL sketch below is the **target** shape;
+`V7__restaurant_profile_columns.sql` is the authoritative file. New in Phase 3:
+`description, address, phone, email, currency (LKR), language (en), logo_storage_*,
+cover_storage_*, service_charge_enabled/rate, tax_enabled/rate/label, max_parties_per_table (4),
+ordering_enabled, allow_orders_when_closed, published, published_at`, plus CHECK constraints
+on rates (0..100), provider enums, max-parties range (1..50) and `published → published_at`
+consistency.
+
 
 ```sql
 CREATE TABLE restaurant (
@@ -444,10 +454,23 @@ CREATE TABLE restaurant_slug_history (
 ) ENGINE=InnoDB ROW_FORMAT=DYNAMIC;
 ```
 
-Why: `UNIQUE(slug)` across history lets the slug-resolution service try `restaurant.slug` then `restaurant_slug_history.slug` with no ambiguity (D-06).
+Why: `UNIQUE(slug)` across history lets the slug-resolution service try `restaurants.slug` then `restaurant_slug_history.slug` with no ambiguity (D-06).
 
-### 7.3 `restaurant_opening_hour` (RE-05, D-24)
+Applied in `V9__restaurant_slug_history.sql`. The migration adds `created_at` alongside
+`retired_at` for operational traceability and swaps the plain `ix_rsh_restaurant` for a
+composite `(restaurant_id, retired_at)` to serve "what were this tenant's old slugs,
+newest first?" cheaply.
+
+### 7.3 `restaurant_opening_hours` (RE-05, D-24)
 Purpose: open/close intervals per weekday in restaurant-local time. The app rejects orders outside hours unless `allow_orders_when_closed=true`.
+
+Applied as `restaurant_opening_hours` (plural) in `V8__restaurant_opening_hours.sql`.
+Columns extended vs. the original sketch: `crosses_midnight TINYINT(1) NOT NULL DEFAULT 0`
+to make the "range crosses midnight" case explicit (AC5), and `version INT` for optimistic
+locking on edits. `opens_at`/`closes_at` are `NOT NULL DEFAULT '00:00:00'` so `closed=1`
+rows don't need NULL handling. `day_of_week` is constrained via CHECK to ISO 1..7. The
+DDL sketch below keeps the original shape for reference; the migration file is the source
+of truth.
 
 ```sql
 CREATE TABLE restaurant_opening_hour (
