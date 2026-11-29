@@ -7,12 +7,11 @@ import lk.qrmenu.auth.exception.EmailTakenException;
 import lk.qrmenu.auth.exception.RegistrationFailedException;
 import lk.qrmenu.auth.exception.SlugTakenException;
 import lk.qrmenu.auth.exception.UpstreamUnavailableException;
-import lk.qrmenu.auth.repository.UserRepository;
-import lk.qrmenu.restaurant.repository.RestaurantRepository;
+import lk.qrmenu.restaurant.service.RestaurantService;
 import lk.qrmenu.shared.model.Restaurant;
 import lk.qrmenu.shared.model.RestaurantUser;
 import lk.qrmenu.shared.model.User;
-import lk.qrmenu.tenant.repository.RestaurantUserRepository;
+import lk.qrmenu.tenant.service.MembershipService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
@@ -48,22 +47,22 @@ public class RegistrationService {
     private static final Pattern SLUG_PATTERN = Pattern.compile("^[a-z0-9-]+$");
 
     private final IdentityProviderClient idp;
-    private final UserRepository userRepository;
-    private final RestaurantRepository restaurantRepository;
-    private final RestaurantUserRepository membershipRepository;
+    private final UserService userService;
+    private final RestaurantService restaurantService;
+    private final MembershipService membershipService;
     private final TransactionTemplate tx;
     private final RegistrationProperties props;
 
     public RegistrationService(IdentityProviderClient idp,
-                               UserRepository userRepository,
-                               RestaurantRepository restaurantRepository,
-                               RestaurantUserRepository membershipRepository,
+                               UserService userService,
+                               RestaurantService restaurantService,
+                               MembershipService membershipService,
                                TransactionTemplate tx,
                                RegistrationProperties props) {
         this.idp = idp;
-        this.userRepository = userRepository;
-        this.restaurantRepository = restaurantRepository;
-        this.membershipRepository = membershipRepository;
+        this.userService = userService;
+        this.restaurantService = restaurantService;
+        this.membershipService = membershipService;
         this.tx = tx;
         this.props = props;
     }
@@ -80,11 +79,11 @@ public class RegistrationService {
 
         // Fast local pre-checks. These are advisory — the DB UNIQUE indexes are still the authority
         // under concurrent registrations (we re-check inside the tx via DataIntegrityViolationException).
-        if (userRepository.existsByEmail(email)) {
+        if (userService.existsByEmail(email)) {
             log.info("register duplicate email path pre-check email-hash={}", maskEmail(email));
             throw new EmailTakenException();
         }
-        if (restaurantRepository.existsBySlug(slug)) {
+        if (restaurantService.existsBySlug(slug)) {
             throw new SlugTakenException();
         }
 
@@ -118,16 +117,16 @@ public class RegistrationService {
                 : Restaurant.Status.PENDING_VERIFICATION;
         try {
             publicId = tx.execute(status -> {
-                User user = userRepository.save(User.create(finalSub, finalEmail, req.ownerName()));
+                User user = userService.save(User.create(finalSub, finalEmail, req.ownerName()));
                 String pid = UlidCreator.getUlid().toString();
-                Restaurant restaurant = restaurantRepository.save(Restaurant.create(
+                Restaurant restaurant = restaurantService.save(Restaurant.create(
                         pid,
                         req.restaurantName(),
                         finalSlug,
                         initialStatus,
                         req.timezone() == null || req.timezone().isBlank() ? "Asia/Colombo" : req.timezone()
                 ));
-                membershipRepository.save(RestaurantUser.create(
+                membershipService.saveMembership(RestaurantUser.create(
                         restaurant.getId(),
                         user.getId(),
                         RestaurantUser.Role.OWNER,
@@ -169,7 +168,7 @@ public class RegistrationService {
     @Transactional(readOnly = true)
     public void resendVerifyEmail(String rawEmail) {
         String email = normalise(rawEmail);
-        userRepository.findByEmail(email).ifPresent(u -> {
+        userService.findByEmail(email).ifPresent(u -> {
             try {
                 idp.sendExecuteActionsEmail(u.getKeycloakSub(), List.of("VERIFY_EMAIL"));
             } catch (RuntimeException e) {

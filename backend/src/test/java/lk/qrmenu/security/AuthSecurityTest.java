@@ -125,7 +125,7 @@ class AuthSecurityTest extends KeycloakIntegrationTest {
                         .header("Authorization", "Bearer " + cashierJwt)
                         .header("X-Restaurant-Id", RESTAURANT_A_PUBLIC_ID)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"name\":\"Test\",\"email\":\"t-" + UUID.randomUUID() + "@test.com\",\"role\":\"CASHIER\"}"))
+                        .content("{\"displayName\":\"Test\",\"email\":\"t-" + UUID.randomUUID() + "@test.com\",\"role\":\"CASHIER\"}"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("ROLE_INSUFFICIENT"));
     }
@@ -177,7 +177,7 @@ class AuthSecurityTest extends KeycloakIntegrationTest {
                         .header("Authorization", "Bearer " + managerJwt)
                         .header("X-Restaurant-Id", RESTAURANT_A_PUBLIC_ID)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"name\":\"Attempted\",\"email\":\"att-" + UUID.randomUUID() + "@test.com\",\"role\":\"OWNER\"}"))
+                        .content("{\"displayName\":\"Attempted\",\"email\":\"att-" + UUID.randomUUID() + "@test.com\",\"role\":\"OWNER\"}"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("ROLE_ESCALATION"));
     }
@@ -189,7 +189,7 @@ class AuthSecurityTest extends KeycloakIntegrationTest {
                         .header("Authorization", "Bearer " + managerJwt)
                         .header("X-Restaurant-Id", RESTAURANT_A_PUBLIC_ID)
                         .contentType(MediaType.APPLICATION_JSON)
-                        .content("{\"name\":\"Attempted\",\"email\":\"att2-" + UUID.randomUUID() + "@test.com\",\"role\":\"MANAGER\"}"))
+                        .content("{\"displayName\":\"Attempted\",\"email\":\"att2-" + UUID.randomUUID() + "@test.com\",\"role\":\"MANAGER\"}"))
                 .andExpect(status().isForbidden())
                 .andExpect(jsonPath("$.code").value("ROLE_ESCALATION"));
     }
@@ -234,22 +234,24 @@ class AuthSecurityTest extends KeycloakIntegrationTest {
     // =========================================================================
 
     @Test
-    @DisplayName("D-20: /api/auth/login does not exist on the backend (Keycloak-hosted)")
+    @DisplayName("D-20: /api/auth/login is not a permit-all endpoint on the backend (Keycloak-hosted)")
     void D20_loginEndpointDoesNotExist() throws Exception {
-        // The register endpoint is permit-all; login is not mapped at all → 404.
+        // D-20: there is no unauthenticated login endpoint. With oauth2-enabled=true, any
+        // non-permit-all path returns 401 (security runs before dispatcher mapping), which
+        // is exactly what we need to prove: login is not handled here.
         mockMvc.perform(post("/api/auth/login")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"x@x.com\",\"password\":\"x\"}"))
-                .andExpect(status().isNotFound());
+                .andExpect(status().isUnauthorized());
     }
 
     @Test
-    @DisplayName("D-20: /api/auth/reset-password does not exist on the backend")
+    @DisplayName("D-20: /api/auth/reset-password is not a permit-all endpoint on the backend")
     void D20_resetPasswordEndpointDoesNotExist() throws Exception {
         mockMvc.perform(post("/api/auth/reset-password")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"x@x.com\"}"))
-                .andExpect(status().isNotFound());
+                .andExpect(status().isUnauthorized());
     }
 
     // =========================================================================

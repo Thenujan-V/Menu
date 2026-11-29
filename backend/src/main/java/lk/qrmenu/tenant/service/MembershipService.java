@@ -1,7 +1,7 @@
 package lk.qrmenu.tenant.service;
 
-import lk.qrmenu.auth.repository.UserRepository;
-import lk.qrmenu.restaurant.repository.RestaurantRepository;
+import lk.qrmenu.auth.service.UserService;
+import lk.qrmenu.restaurant.service.RestaurantService;
 import lk.qrmenu.shared.model.Restaurant;
 import lk.qrmenu.shared.model.RestaurantUser;
 import lk.qrmenu.shared.model.User;
@@ -21,6 +21,10 @@ import java.util.Optional;
  * 60-second Redis cache (feature 02-auth-tenancy). The DB is the authority; the cache only shaves
  * latency and is evicted on every membership write.
  * <p>
+ * Also acts as the tenant module's cross-module facade for {@link RestaurantUser} entity access
+ * so other modules do not reach into {@link RestaurantUserRepository} directly (CLAUDE.md
+ * cross-module rule, enforced by {@code ModuleBoundariesTest}).
+ * <p>
  * Never trust a restaurant id taken from a request header alone — this service validates that the
  * subject actually has an ACTIVE membership at that restaurant before returning (D-15, D-22).
  */
@@ -32,17 +36,17 @@ public class MembershipService {
     /** Cache TTL per feature 02-auth-tenancy. */
     static final Duration CACHE_TTL = Duration.ofSeconds(60);
 
-    private final UserRepository userRepository;
-    private final RestaurantRepository restaurantRepository;
+    private final UserService userService;
+    private final RestaurantService restaurantService;
     private final RestaurantUserRepository membershipRepository;
     private final StringRedisTemplate redis;
 
-    public MembershipService(UserRepository userRepository,
-                             RestaurantRepository restaurantRepository,
+    public MembershipService(UserService userService,
+                             RestaurantService restaurantService,
                              RestaurantUserRepository membershipRepository,
                              StringRedisTemplate redis) {
-        this.userRepository = userRepository;
-        this.restaurantRepository = restaurantRepository;
+        this.userService = userService;
+        this.restaurantService = restaurantService;
         this.membershipRepository = membershipRepository;
         this.redis = redis;
     }
@@ -50,8 +54,7 @@ public class MembershipService {
     /** Find (or lazily project from Keycloak sub) the local user row. */
     @Transactional(readOnly = true)
     public Optional<User> findLocalUser(String keycloakSub) {
-        if (keycloakSub == null) return Optional.empty();
-        return userRepository.findByKeycloakSub(keycloakSub);
+        return userService.findByKeycloakSub(keycloakSub);
     }
 
     /** List of ACTIVE memberships for /api/me. Not cached per-sub to keep the cache keyspace bounded. */
@@ -83,7 +86,7 @@ public class MembershipService {
             return Optional.of(parsed);
         }
 
-        Optional<Restaurant> r = restaurantRepository.findByPublicId(restaurantPublicId);
+        Optional<Restaurant> r = restaurantService.findByPublicId(restaurantPublicId);
         if (r.isEmpty()) return Optional.empty();
         Restaurant restaurant = r.get();
 
@@ -120,8 +123,40 @@ public class MembershipService {
         }
     }
 
+    // ----- Cross-module entity facade (used by auth.*Service) -------------------------------
+
+    @Transactional(readOnly = true)
+    public Optional<RestaurantUser> findMembershipById(Long id) {
+        if (id == null) return Optional.empty();
+        return membershipRepository.findById(id);
+    }
+
+    @Transactional(readOnly = true)
+    public Optional<RestaurantUser> findMembershipByRestaurantIdAndUserId(Long restaurantId, Long userId) {
+        if (restaurantId == null || userId == null) return Optional.empty();
+        return membershipRepository.findByRestaurantIdAndUserId(restaurantId, userId);
+    }
+
+    @Transactional(readOnly = true)
+    public List<RestaurantUser> findMembershipsByRestaurantId(Long restaurantId) {
+        return membershipRepository.findAllByRestaurantId(restaurantId);
+    }
+
+    @Transactional(readOnly = true)
+    public long countMembershipsByRestaurantIdAndRoleAndStatus(
+            Long restaurantId, RestaurantUser.Role role, RestaurantUser.Status status) {
+        return membershipRepository.countByRestaurantIdAndRoleAndStatus(restaurantId, role, status);
+    }
+
+    @Transactional
+    public RestaurantUser saveMembership(RestaurantUser membership) {
+        return membershipRepository.save(membership);
+    }
+
+    // ----- internals ------------------------------------------------------------------------
+
     private MembershipView toView(RestaurantUser r) {
-        Restaurant restaurant = restaurantRepository.findById(r.getRestaurantId()).orElse(null);
+        Restaurant restaurant = restaurantService.findById(r.getRestaurantId()).orElse(null);
         return new MembershipView(
                 r.getId(),
                 r.getUserId(),

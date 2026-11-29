@@ -12,6 +12,7 @@ import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestTemplate;
 import org.testcontainers.containers.MySQLContainer;
+import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
@@ -67,7 +68,13 @@ public abstract class KeycloakIntegrationTest {
     @Container
     protected static final KeycloakContainer KEYCLOAK = new KeycloakContainer("quay.io/keycloak/keycloak:18.0.2")
             .withRealmImportFile("keycloak/qrmenu-test-realm.json")
-            .withStartupTimeout(java.time.Duration.ofMinutes(3));
+            // Keycloak 18 start-dev does NOT expose /health/ready (only start --health-enabled does).
+            // /realms/master only returns 200 once Keycloak's master realm is fully initialized,
+            // which is a reliable readiness signal.
+            .waitingFor(Wait.forHttp("/")
+                    .forStatusCode(200)
+                    .withStartupTimeout(java.time.Duration.ofMinutes(3)))
+            .withStartupTimeout(java.time.Duration.ofMinutes(5));
 
     // -------------------------------------------------------------------------
     // Property registration

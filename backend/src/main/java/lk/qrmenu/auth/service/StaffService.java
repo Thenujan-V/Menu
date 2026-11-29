@@ -9,13 +9,11 @@ import lk.qrmenu.auth.exception.EmailTakenException;
 import lk.qrmenu.auth.exception.LastOwnerException;
 import lk.qrmenu.auth.exception.RoleEscalationException;
 import lk.qrmenu.auth.exception.UpstreamUnavailableException;
-import lk.qrmenu.auth.repository.UserRepository;
 import lk.qrmenu.shared.exception.AppException;
 import lk.qrmenu.shared.exception.ErrorCode;
 import lk.qrmenu.shared.model.RestaurantUser;
 import lk.qrmenu.shared.model.User;
 import lk.qrmenu.shared.service.AuditService;
-import lk.qrmenu.tenant.repository.RestaurantUserRepository;
 import lk.qrmenu.tenant.service.MembershipService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,19 +38,16 @@ public class StaffService {
 
     private static final Logger log = LoggerFactory.getLogger(StaffService.class);
 
-    private final RestaurantUserRepository membershipRepository;
-    private final UserRepository userRepository;
+    private final UserService userService;
     private final IdentityProviderClient idp;
     private final MembershipService membershipService;
     private final AuditService auditService;
 
-    public StaffService(RestaurantUserRepository membershipRepository,
-                        UserRepository userRepository,
+    public StaffService(UserService userService,
                         IdentityProviderClient idp,
                         MembershipService membershipService,
                         AuditService auditService) {
-        this.membershipRepository = membershipRepository;
-        this.userRepository = userRepository;
+        this.userService = userService;
         this.idp = idp;
         this.membershipService = membershipService;
         this.auditService = auditService;
@@ -64,7 +59,7 @@ public class StaffService {
         requireCallerRole(caller, RestaurantUser.Role.OWNER, RestaurantUser.Role.MANAGER,
                 RestaurantUser.Role.CASHIER, RestaurantUser.Role.KITCHEN);
 
-        List<RestaurantUser> rows = membershipRepository.findAllByRestaurantId(caller.restaurantId());
+        List<RestaurantUser> rows = membershipService.findMembershipsByRestaurantId(caller.restaurantId());
         List<RestaurantUser> filtered = new ArrayList<>(rows.size());
         for (RestaurantUser r : rows) {
             if (roleFilter != null && !roleFilter.isBlank()
@@ -104,14 +99,14 @@ public class StaffService {
         String email = req.email().trim().toLowerCase(Locale.ROOT);
 
         // If the user already exists in our DB, just attach a membership; otherwise create in KC first.
-        Optional<User> existing = userRepository.findByEmail(email);
+        Optional<User> existing = userService.findByEmail(email);
         User user;
         boolean createdInKeycloak = false;
         String keycloakSub = null;
         if (existing.isPresent()) {
             user = existing.get();
             // Reject if they already have a membership here.
-            if (membershipRepository.findByRestaurantIdAndUserId(caller.restaurantId(), user.getId()).isPresent()) {
+            if (membershipService.findMembershipByRestaurantIdAndUserId(caller.restaurantId(), user.getId()).isPresent()) {
                 throw new EmailTakenException();
             }
         } else {
@@ -126,7 +121,7 @@ public class StaffService {
                         List.of("UPDATE_PASSWORD", "VERIFY_EMAIL")
                 ));
                 createdInKeycloak = true;
-                user = userRepository.save(User.create(keycloakSub, email, req.displayName()));
+                user = userService.save(User.create(keycloakSub, email, req.displayName()));
             } catch (IdentityProviderClient.EmailAlreadyExistsException e) {
                 throw new EmailTakenException();
             } catch (IdentityProviderClient.IdentityProviderUnavailableException up) {
@@ -134,7 +129,7 @@ public class StaffService {
             }
         }
 
-        RestaurantUser membership = membershipRepository.save(RestaurantUser.create(
+        RestaurantUser membership = membershipService.saveMembership(RestaurantUser.create(
                 caller.restaurantId(), user.getId(), targetRole, RestaurantUser.Status.ACTIVE
         ));
 
@@ -191,7 +186,7 @@ public class StaffService {
                 }
                 target.setStatus(newStatus);
                 // Reflect into Keycloak (AU-07). Best-effort but logged.
-                User u = userRepository.findById(target.getUserId()).orElse(null);
+                User u = userService.findById(target.getUserId()).orElse(null);
                 if (u != null) {
                     try {
                         if (newStatus == RestaurantUser.Status.INACTIVE) idp.disableUser(u.getKeycloakSub());
@@ -206,9 +201,9 @@ public class StaffService {
             }
         }
 
-        RestaurantUser saved = membershipRepository.save(target);
+        RestaurantUser saved = membershipService.saveMembership(target);
         // Evict membership cache so the next request sees the change (AU-07, AC5 upper bound).
-        userRepository.findById(saved.getUserId()).ifPresent(u ->
+        userService.findById(saved.getUserId()).ifPresent(u ->
                 membershipService.evict(u.getId(), caller.restaurantPublicId()));
         return toDto(saved);
     }
@@ -229,9 +224,9 @@ public class StaffService {
         if (target.getStatus() == RestaurantUser.Status.INACTIVE) return;
 
         target.setStatus(RestaurantUser.Status.INACTIVE);
-        membershipRepository.save(target);
+        membershipService.saveMembership(target);
 
-        userRepository.findById(target.getUserId()).ifPresent(u -> {
+        userService.findById(target.getUserId()).ifPresent(u -> {
             try { idp.disableUser(u.getKeycloakSub()); }
             catch (RuntimeException e) { log.warn("idp disable failed sub={}", u.getKeycloakSub()); }
             membershipService.evict(u.getId(), caller.restaurantPublicId());
@@ -246,7 +241,7 @@ public class StaffService {
     public void resendInvite(StaffAuthenticationContext caller, Long staffId) {
         requireCallerRole(caller, RestaurantUser.Role.OWNER, RestaurantUser.Role.MANAGER);
         RestaurantUser target = loadMembership(caller.restaurantId(), staffId);
-        User u = userRepository.findById(target.getUserId())
+        User u = userService.findById(target.getUserId())
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         HttpStatus.NOT_FOUND, "Staff user not found"));
         try {
@@ -261,7 +256,7 @@ public class StaffService {
     // --- helpers ---
 
     private RestaurantUser loadMembership(Long restaurantId, Long membershipId) {
-        RestaurantUser row = membershipRepository.findById(membershipId)
+        RestaurantUser row = membershipService.findMembershipById(membershipId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         HttpStatus.NOT_FOUND, "Staff member not found"));
         if (!row.getRestaurantId().equals(restaurantId)) {
@@ -298,7 +293,7 @@ public class StaffService {
     }
 
     private void ensureNotLastOwner(RestaurantUser target) {
-        long activeOwners = membershipRepository.countByRestaurantIdAndRoleAndStatus(
+        long activeOwners = membershipService.countMembershipsByRestaurantIdAndRoleAndStatus(
                 target.getRestaurantId(), RestaurantUser.Role.OWNER, RestaurantUser.Status.ACTIVE);
         if (activeOwners <= 1) {
             throw new LastOwnerException();
@@ -306,7 +301,7 @@ public class StaffService {
     }
 
     private StaffDto toDto(RestaurantUser row) {
-        User u = userRepository.findById(row.getUserId()).orElse(null);
+        User u = userService.findById(row.getUserId()).orElse(null);
         return new StaffDto(
                 String.valueOf(row.getId()),
                 u == null ? null : u.getKeycloakSub(),

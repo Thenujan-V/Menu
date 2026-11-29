@@ -10,7 +10,9 @@ import org.springframework.security.config.annotation.method.configuration.Enabl
 import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
+import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
 import org.springframework.security.web.SecurityFilterChain;
+import org.springframework.security.web.authentication.AnonymousAuthenticationFilter;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 
 /**
@@ -54,20 +56,26 @@ public class SecurityConfig {
                 .securityMatcher("/api/**")
                 .csrf(csrf -> csrf.disable())
                 .sessionManagement(sm -> sm.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
-                .authorizeHttpRequests(a -> a
-                        .requestMatchers("/api/auth/register", "/api/auth/verify-email/resend").permitAll()
-                        .anyRequest().authenticated()
-                );
+                .authorizeHttpRequests(a -> {
+                    if (oauth2Enabled) {
+                        a.requestMatchers("/api/auth/register", "/api/auth/verify-email/resend").permitAll()
+                                .anyRequest().authenticated();
+                    } else {
+                        // Dev / unit-test mode: allow everything through so endpoints can be exercised
+                        // without a real Keycloak. Integration tests flip oauth2-enabled=true.
+                        a.anyRequest().permitAll();
+                    }
+                });
 
         if (oauth2Enabled) {
             http.oauth2ResourceServer(o -> o.jwt(j -> j.jwtAuthenticationConverter(jwtConverter)));
+            // Must run AFTER BearerTokenAuthenticationFilter so the JWT is in the SecurityContext
+            // when we read it to resolve local user + membership.
+            http.addFilterAfter(staffMembershipFilter, BearerTokenAuthenticationFilter.class);
         } else {
-            // Dev / unit-test mode: allow everything through so endpoints can be exercised without
-            // a real Keycloak. Integration tests flip oauth2-enabled=true.
-            http.authorizeHttpRequests(a -> a.anyRequest().permitAll());
+            // No JWT filter in this chain; place after the usual anonymous filter position.
+            http.addFilterAfter(staffMembershipFilter, AnonymousAuthenticationFilter.class);
         }
-
-        http.addFilterAfter(staffMembershipFilter, UsernamePasswordAuthenticationFilter.class);
         return http.build();
     }
 

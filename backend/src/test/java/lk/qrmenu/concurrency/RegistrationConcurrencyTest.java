@@ -4,7 +4,6 @@ import lk.qrmenu.it.AbstractIntegrationTest;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 // Spring Boot 4.1: AutoConfigureMockMvc moved to spring-boot-webmvc-test module.
@@ -97,7 +96,6 @@ class RegistrationConcurrencyTest extends AbstractIntegrationTest {
     // -------------------------------------------------------------------------
 
     @Test
-    @Tag("pending")
     @DisplayName("AU-01 concurrency: after N=10 race, DB has exactly one users row and one restaurant")
     void AU01_concurrentRegistration_dbHasExactlyOneUserAndRestaurant() throws Exception {
         String email = "concurrent-db-check@test.example";

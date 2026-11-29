@@ -2,7 +2,7 @@ package lk.qrmenu.auth.service;
 
 import lk.qrmenu.auth.config.StaffAuthenticationContext;
 import lk.qrmenu.auth.dto.MeResponse;
-import lk.qrmenu.restaurant.repository.RestaurantRepository;
+import lk.qrmenu.restaurant.service.RestaurantService;
 import lk.qrmenu.shared.exception.AppException;
 import lk.qrmenu.shared.exception.ErrorCode;
 import lk.qrmenu.tenant.service.MembershipService;
@@ -21,11 +21,11 @@ import java.util.List;
 public class MeService {
 
     private final MembershipService membershipService;
-    private final RestaurantRepository restaurantRepository;
+    private final RestaurantService restaurantService;
 
-    public MeService(MembershipService membershipService, RestaurantRepository restaurantRepository) {
+    public MeService(MembershipService membershipService, RestaurantService restaurantService) {
         this.membershipService = membershipService;
-        this.restaurantRepository = restaurantRepository;
+        this.restaurantService = restaurantService;
     }
 
     @Transactional(readOnly = true)
@@ -37,7 +37,7 @@ public class MeService {
         List<MeResponse.MembershipDto> dto = memberships.stream()
                 .map(m -> new MeResponse.MembershipDto(
                         m.restaurantPublicId(),
-                        restaurantRepository.findById(m.restaurantId())
+                        restaurantService.findById(m.restaurantId())
                                 .map(r -> r.getName()).orElse(null),
                         m.role(),
                         m.status()
