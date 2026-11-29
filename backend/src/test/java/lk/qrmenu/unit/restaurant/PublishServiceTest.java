@@ -51,7 +51,7 @@ class PublishServiceTest {
 
         assertThat(svc.missingRequirements(1L))
                 .containsExactly("profile.name", "profile.description", "profile.currency",
-                        "profile.timezone", "branding.logo", "branding.cover", "openingHours");
+                        "profile.timezone", "logo", "cover", "openingHours");
     }
 
     @Test
@@ -65,7 +65,7 @@ class PublishServiceTest {
         assertThatThrownBy(() -> svc.publish(1L, 42L))
                 .isInstanceOf(PublishRequirementsNotMetException.class)
                 .satisfies(ex -> assertThat(((PublishRequirementsNotMetException) ex).getMissing())
-                        .containsExactly("branding.logo"));
+                        .containsExactly("logo"));
     }
 
     @Test

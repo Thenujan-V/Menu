@@ -244,7 +244,7 @@ class RestaurantProfileIT extends KeycloakIntegrationTest {
 
         // The metadata must contain the changed fields.
         String metadata = jdbc.queryForObject(
-                "SELECT metadata FROM audit_log "
+                "SELECT details_json FROM audit_log "
                 + "WHERE restaurant_id = ? AND action = 'RESTAURANT_PROFILE_UPDATED' "
                 + "ORDER BY created_at DESC LIMIT 1",
                 String.class, restaurantAId);

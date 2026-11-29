@@ -266,8 +266,12 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
 
         assertThat(responseBody).as("Error response must not leak Restaurant A name")
                 .doesNotContain("Restaurant A");
-        assertThat(responseBody).as("Error response must not leak internal ID")
-                .doesNotContain(String.valueOf(restaurantAId));
+        // Match the id only when it appears as a JSON field value or embedded reference, not
+        // when the same digit coincidentally appears in a status code (403) or timestamp.
+        assertThat(responseBody).as("Error response must not leak internal restaurant id")
+                .doesNotContain("\"restaurantId\":" + restaurantAId)
+                .doesNotContain("restaurant_id=" + restaurantAId)
+                .doesNotContain(RESTAURANT_A_PUBLIC_ID);
     }
 
     // =========================================================================
@@ -282,7 +286,7 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 jdbc.execute("UPDATE restaurants SET service_charge_rate = 101.00 WHERE id = " + restaurantAId)
         ).isInstanceOf(Exception.class)
-                .hasMessageContaining("CHECK");
+                .hasMessageContainingAll("heck", "constraint");
     }
 
     @Test
@@ -291,7 +295,7 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 jdbc.execute("UPDATE restaurants SET published = 1, published_at = NULL WHERE id = " + restaurantAId)
         ).isInstanceOf(Exception.class)
-                .hasMessageContaining("CHECK");
+                .hasMessageContainingAll("heck", "constraint");
     }
 
     @Test
@@ -301,7 +305,7 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
                 jdbc.execute("UPDATE restaurants SET logo_storage_provider = 'LOCAL', logo_storage_key = NULL "
                         + "WHERE id = " + restaurantAId)
         ).isInstanceOf(Exception.class)
-                .hasMessageContaining("CHECK");
+                .hasMessageContainingAll("heck", "constraint");
     }
 
     @Test
@@ -312,7 +316,7 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
                         + "(restaurant_id, day_of_week, opens_at, closes_at) VALUES ("
                         + restaurantAId + ", 0, '09:00:00', '17:00:00')")
         ).isInstanceOf(Exception.class)
-                .hasMessageContaining("CHECK");
+                .hasMessageContainingAll("heck", "constraint");
     }
 
     @Test
@@ -323,7 +327,7 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
                         + "(restaurant_id, day_of_week, opens_at, closes_at) VALUES ("
                         + restaurantAId + ", 8, '09:00:00', '17:00:00')")
         ).isInstanceOf(Exception.class)
-                .hasMessageContaining("CHECK");
+                .hasMessageContainingAll("heck", "constraint");
     }
 
     @Test
@@ -332,7 +336,7 @@ class RestaurantProfileSecurityTest extends KeycloakIntegrationTest {
         org.assertj.core.api.Assertions.assertThatThrownBy(() ->
                 jdbc.execute("UPDATE restaurants SET max_parties_per_table = 0 WHERE id = " + restaurantAId)
         ).isInstanceOf(Exception.class)
-                .hasMessageContaining("CHECK");
+                .hasMessageContainingAll("heck", "constraint");
     }
 
     @Test

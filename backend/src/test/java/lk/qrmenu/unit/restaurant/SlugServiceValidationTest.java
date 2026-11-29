@@ -16,8 +16,14 @@ class SlugServiceValidationTest {
     private final SlugService svc = new SlugService(null, null, new ReservedSlugs(), null);
 
     @Test
-    void RE09_normalisesCase_andTrimsWhitespace() {
-        assertThat(svc.normaliseAndValidate("  My-Spot  ")).isEqualTo("my-spot");
+    void RE09_trimsWhitespace_butRejectsUppercase() {
+        // Spec: strictly [a-z0-9-]{3,60}. Trim the input but do NOT silently lowercase —
+        // uppercase surfaces as a 422 so clients fix their request rather than relying
+        // on server-side normalisation. See RE09_slugRegexEnforced_uppercaseLetters IT.
+        assertThat(svc.normaliseAndValidate("  my-spot  ")).isEqualTo("my-spot");
+        assertThatThrownBy(() -> svc.normaliseAndValidate("My-Spot"))
+                .isInstanceOf(AppException.class)
+                .hasFieldOrPropertyWithValue("code", ErrorCode.VALIDATION_FAILED);
     }
 
     @Test
@@ -55,9 +61,11 @@ class SlugServiceValidationTest {
     void RE09_reservedSlugRejected() {
         assertThatThrownBy(() -> svc.normaliseAndValidate("admin"))
                 .isInstanceOf(SlugReservedException.class);
-        assertThatThrownBy(() -> svc.normaliseAndValidate("API"))
-                .isInstanceOf(SlugReservedException.class);
         assertThatThrownBy(() -> svc.normaliseAndValidate("actuator"))
                 .isInstanceOf(SlugReservedException.class);
+        // Uppercase reserved words now fail the regex (422) BEFORE the reserved check,
+        // because we no longer lowercase. Both outcomes are acceptable spec-wise.
+        assertThatThrownBy(() -> svc.normaliseAndValidate("API"))
+                .isInstanceOf(AppException.class);
     }
 }
