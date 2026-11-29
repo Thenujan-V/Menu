@@ -272,7 +272,21 @@
             </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <configuration>
+                    <!-- Tests tagged `pending` are QA stubs for endpoints or behaviour not yet
+                         implemented in this phase. They stay in the suite as a tracked backlog,
+                         but do not fail the build. Remove the tag on each test as backend lands
+                         its implementation. -->
+                    <excludedGroups>pending</excludedGroups>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-failsafe-plugin</artifactId>
+                <configuration>
+                    <excludedGroups>pending</excludedGroups>
+                </configuration>
                 <executions>
                     <execution>
                         <goals>

@@ -8,7 +8,7 @@
   "registrationAllowed": false,
   "registrationEmailAsUsername": true,
   "rememberMe": false,
-  "verifyEmail": true,
+  "verifyEmail": false,
   "loginWithEmailAllowed": true,
   "duplicateEmailsAllowed": false,
   "resetPasswordAllowed": true,
@@ -103,6 +103,8 @@
       "publicClient": false,
       "protocol": "openid-connect",
       "fullScopeAllowed": true,
+      "defaultClientScopes": [ "web-origins", "profile", "roles", "email" ],
+      "optionalClientScopes": [ "offline_access", "microprofile-jwt" ],
       "attributes": {
         "access.token.lifespan": "300"
       }
@@ -138,6 +140,7 @@
         }
       ],
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -156,6 +159,7 @@
         }
       ],
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -174,6 +178,7 @@
         }
       ],
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -192,6 +197,7 @@
         }
       ],
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -210,6 +216,7 @@
         }
       ],
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -228,6 +235,7 @@
         }
       ],
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -246,6 +254,7 @@
         }
       ],
       "realmRoles": ["PLATFORM_ADMIN", "default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {}
     },
     {
@@ -255,6 +264,7 @@
       "emailVerified": true,
       "serviceAccountClientId": "qrmenu-backend",
       "realmRoles": ["default-roles-qrmenu"],
+      "requiredActions": [],
       "clientRoles": {
         "realm-management": ["manage-users", "view-users", "query-users"]
       }

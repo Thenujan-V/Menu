@@ -1,20 +1,16 @@
 package lk.qrmenu.it.support;
 
-import com.redis.testcontainers.RedisContainer;
 import dasniko.testcontainers.keycloak.KeycloakContainer;
+import lk.qrmenu.it.AbstractIntegrationTest;
 import org.springframework.http.HttpEntity;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.test.context.ActiveProfiles;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.util.LinkedMultiValueMap;
 import org.springframework.util.MultiValueMap;
 import org.springframework.web.client.RestTemplate;
-import org.testcontainers.containers.MySQLContainer;
 import org.testcontainers.containers.wait.strategy.Wait;
-import org.testcontainers.junit.jupiter.Container;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.Map;
 
@@ -37,25 +33,12 @@ import java.util.Map;
  * {@code app.security.oauth2-enabled=true} activates the real RS256 JWT validator pointing at
  * the container-local issuer.</p>
  */
-@Testcontainers
-@ActiveProfiles("it")
-public abstract class KeycloakIntegrationTest {
+public abstract class KeycloakIntegrationTest extends AbstractIntegrationTest {
 
-    // -------------------------------------------------------------------------
-    // Static containers — shared across all subclasses in the JVM.
-    // -------------------------------------------------------------------------
-
-    @Container
-    static final MySQLContainer<?> MYSQL = new MySQLContainer<>("mysql:8.4")
-            .withDatabaseName("qrmenu_test")
-            .withUsername("qrmenu")
-            .withPassword("qrmenu")
-            .withReuse(false);
-
-    @Container
-    static final RedisContainer REDIS = new RedisContainer(
-            RedisContainer.DEFAULT_IMAGE_NAME.withTag("7-alpine"))
-            .withReuse(false);
+    // Inherits MySQL + Redis + @Testcontainers + @ActiveProfiles("it") from AbstractIntegrationTest.
+    // Having a single JVM-wide MySQL/Redis pair (instead of one per base class) was the fix for
+    // Keycloak timing out during full-suite runs — five concurrent containers starved Docker and
+    // the Keycloak HTTP wait blew its 3-min budget. See docs/qa/phase-3-handoff-note.md.
 
     /**
      * Keycloak 18.0.2 Quarkus distribution. No {@code /auth} prefix (D-02).
@@ -65,45 +48,30 @@ public abstract class KeycloakIntegrationTest {
      * Startup timeout is set to 3 minutes to accommodate the initial Quarkus augmentation step
      * which can take 15–30 s on first run.
      */
-    @Container
     protected static final KeycloakContainer KEYCLOAK = new KeycloakContainer("quay.io/keycloak/keycloak:18.0.2")
             .withRealmImportFile("keycloak/qrmenu-test-realm.json")
-            // Keycloak 18 start-dev does NOT expose /health/ready (only start --health-enabled does).
-            // /realms/master only returns 200 once Keycloak's master realm is fully initialized,
-            // which is a reliable readiness signal.
-            .waitingFor(Wait.forHttp("/")
-                    .forStatusCode(200)
-                    .withStartupTimeout(java.time.Duration.ofMinutes(3)))
+            // Log-message wait: the Quarkus startup banner appears exactly once and is far more
+            // reliable than HTTP polling, which under Docker-daemon load can hang on the TCP
+            // SYN-ACK long enough to blow a 3-min budget. Observed Keycloak-18 boot time is ~15s
+            // in isolation; headroom here is for CI runs where MySQL/Redis are already busy.
+            .waitingFor(Wait.forLogMessage(".*Keycloak 18\\.0\\.2 on JVM.*started in.*", 1)
+                    .withStartupTimeout(java.time.Duration.ofMinutes(5)))
             .withStartupTimeout(java.time.Duration.ofMinutes(5));
 
     // -------------------------------------------------------------------------
     // Property registration
     // -------------------------------------------------------------------------
 
-    // Static initialiser: start containers immediately at class-load time so that the
-    // @DynamicPropertySource lambdas can safely call getMappedPort() / getJdbcUrl() etc.
-    // This avoids the "Mapped port can only be obtained after the container is started"
-    // IllegalStateException that occurs when the Spring test context is bootstrapped before
-    // the JUnit 5 Testcontainers extension has had a chance to run BeforeAllCallback.
+    // MYSQL + REDIS are already started by AbstractIntegrationTest's static initialiser
+    // (inherited). Here we only need to spin up Keycloak at class-load so its mapped URL is
+    // available before the Spring context boots. No @Container annotation → no extension
+    // lifecycle; the container lives for the JVM and is cleaned up by Ryuk at exit.
     static {
-        MYSQL.start();
-        REDIS.start();
         KEYCLOAK.start();
     }
 
     @DynamicPropertySource
-    static void registerProperties(DynamicPropertyRegistry registry) {
-        // MySQL
-        registry.add("spring.datasource.url", () ->
-                MYSQL.getJdbcUrl()
-                        + "?useSSL=false&serverTimezone=UTC&characterEncoding=utf8&allowPublicKeyRetrieval=true");
-        registry.add("spring.datasource.username", MYSQL::getUsername);
-        registry.add("spring.datasource.password", MYSQL::getPassword);
-
-        // Redis
-        registry.add("spring.data.redis.host", REDIS::getHost);
-        registry.add("spring.data.redis.port", () -> REDIS.getMappedPort(6379));
-
+    static void registerKeycloakProperties(DynamicPropertyRegistry registry) {
         // Keycloak — Quarkus distribution, no /auth prefix (D-02).
         registry.add("spring.security.oauth2.resourceserver.jwt.issuer-uri",
                 () -> KEYCLOAK.getAuthServerUrl() + "/realms/qrmenu");
