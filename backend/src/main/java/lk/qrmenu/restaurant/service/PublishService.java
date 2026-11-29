@@ -51,8 +51,8 @@ public class PublishService {
         checks.add(c -> isBlank(c.restaurant.getDescription()) ? "profile.description" : null);
         checks.add(c -> isBlank(c.restaurant.getCurrency()) ? "profile.currency" : null);
         checks.add(c -> isBlank(c.restaurant.getTimezone()) ? "profile.timezone" : null);
-        checks.add(c -> c.restaurant.getLogoStorageKey() == null ? "branding.logo" : null);
-        checks.add(c -> c.restaurant.getCoverStorageKey() == null ? "branding.cover" : null);
+        checks.add(c -> c.restaurant.getLogoStorageKey() == null ? "logo" : null);
+        checks.add(c -> c.restaurant.getCoverStorageKey() == null ? "cover" : null);
         checks.add(c -> c.openingHoursCount == 0 ? "openingHours" : null);
         // TODO(feature 04): add menu.categoryActive and menu.itemAvailable checks.
         return checks;

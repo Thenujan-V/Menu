@@ -57,11 +57,14 @@ public class SlugService {
      */
     public String normaliseAndValidate(String raw) {
         if (raw == null) {
-            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.BAD_REQUEST, "slug required");
+            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.UNPROCESSABLE_ENTITY,
+                    "slug required");
         }
-        String n = raw.trim().toLowerCase(Locale.ROOT);
+        // Trim only. Do NOT silently lowercase — spec says "lowercase [a-z0-9-]{3,60}",
+        // so uppercase input is a client-side bug and must surface as 422, not be papered over.
+        String n = raw.trim();
         if (!SLUG_PATTERN.matcher(n).matches()) {
-            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.BAD_REQUEST,
+            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.UNPROCESSABLE_ENTITY,
                     "slug must match " + SLUG_PATTERN.pattern());
         }
         if (reservedSlugs.isReserved(n)) {
@@ -76,11 +79,23 @@ public class SlugService {
      */
     @Transactional
     public SlugChangeResponse changeSlug(Long restaurantId, Long actorUserId, String rawNewSlug) {
+        return changeSlug(restaurantId, actorUserId, rawNewSlug, null);
+    }
+
+    /** As above, with optional client-supplied version for SEC-P3-02 OCC round-trip. */
+    @Transactional
+    public SlugChangeResponse changeSlug(Long restaurantId, Long actorUserId, String rawNewSlug,
+                                         Long expectedVersion) {
         String newSlug = normaliseAndValidate(rawNewSlug);
 
         Restaurant restaurant = restaurantRepository.findById(restaurantId)
                 .orElseThrow(() -> new AppException(ErrorCode.RESOURCE_NOT_FOUND,
                         HttpStatus.NOT_FOUND, "Restaurant not found"));
+
+        if (expectedVersion != null && !expectedVersion.equals(restaurant.getVersion())) {
+            throw new org.springframework.orm.ObjectOptimisticLockingFailureException(
+                    Restaurant.class, restaurantId);
+        }
 
         String oldSlug = restaurant.getSlug();
         if (newSlug.equals(oldSlug)) {

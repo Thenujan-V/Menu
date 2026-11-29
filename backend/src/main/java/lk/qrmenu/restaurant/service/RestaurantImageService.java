@@ -102,8 +102,11 @@ public class RestaurantImageService {
                         + validated.contentType() + "\"}");
 
         String url = storageService.url(key, DEFAULT_URL_TTL);
-        return new RestaurantImageResponse(kind.name(), newProvider.name(), url,
-                validated.content().length, validated.contentType());
+        return kind == Kind.LOGO
+                ? RestaurantImageResponse.logo(newProvider.name(), url,
+                        validated.content().length, validated.contentType())
+                : RestaurantImageResponse.cover(newProvider.name(), url,
+                        validated.content().length, validated.contentType());
     }
 
     private static String extensionFor(String contentType) {

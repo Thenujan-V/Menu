@@ -78,14 +78,14 @@ public class OpeningHoursService {
 
     /** Public for unit tests — pure validation, no DB side effect. */
     public List<Validated> validate(OpeningHoursRequest req) {
-        if (req == null || req.days() == null) {
+        if (req == null || req.hours() == null) {
             throw new InvalidOpeningHoursException("days[] is required");
         }
 
         Map<DayOfWeek, List<Validated>> byDay = new EnumMap<>(DayOfWeek.class);
-        List<Validated> all = new ArrayList<>(req.days().size());
+        List<Validated> all = new ArrayList<>(req.hours().size());
 
-        for (OpeningHoursRequest.DayHours d : req.days()) {
+        for (OpeningHoursRequest.DayHours d : req.hours()) {
             if (d == null || d.dayOfWeek() == null) {
                 throw new InvalidOpeningHoursException("dayOfWeek is required");
             }
@@ -100,10 +100,9 @@ public class OpeningHoursService {
             boolean crosses = Boolean.TRUE.equals(d.crossesMidnight());
 
             if (closed) {
-                if (d.opensAt() != null || d.closesAt() != null) {
-                    throw new InvalidOpeningHoursException(
-                            "closed=true cannot carry opensAt/closesAt for day " + dow);
-                }
+                // closed=true authoritatively means "no service this day". Any opensAt/closesAt
+                // carried by the client is ignored (not rejected) — the DB stores the canonical
+                // 00:00/00:00 sentinel. Still reject a nonsensical crosses=true on a closed day.
                 if (crosses) {
                     throw new InvalidOpeningHoursException(
                             "closed=true cannot have crossesMidnight=true for day " + dow);

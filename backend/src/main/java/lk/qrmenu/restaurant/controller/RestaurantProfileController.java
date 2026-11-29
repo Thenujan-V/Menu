@@ -111,7 +111,7 @@ public class RestaurantProfileController {
     public SlugChangeResponse changeSlug(HttpServletRequest request,
                                          @Valid @RequestBody SlugChangeRequest req) {
         StaffAuthenticationContext ctx = requireOwnerOrManager(request);
-        return slugService.changeSlug(ctx.restaurantId(), ctx.localUserId(), req.slug());
+        return slugService.changeSlug(ctx.restaurantId(), ctx.localUserId(), req.slug(), req.version());
     }
 
     @PostMapping("/publish")

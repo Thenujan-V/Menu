@@ -49,7 +49,10 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(MethodArgumentNotValidException.class)
     public ResponseEntity<ProblemDetail> handleValidation(MethodArgumentNotValidException ex, HttpServletRequest req) {
-        ProblemDetail pd = problem(HttpStatus.BAD_REQUEST, ErrorCode.VALIDATION_FAILED,
+        // Spec: bean-validation failures on request bodies are "semantically invalid request"
+        // — 422 Unprocessable Entity. 400 is reserved for truly malformed requests
+        // (unparseable JSON, missing required body, etc. — handled elsewhere by Spring).
+        ProblemDetail pd = problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.VALIDATION_FAILED,
                 "Request validation failed", req);
         List<Map<String, String>> errors = new ArrayList<>();
         for (FieldError fe : ex.getBindingResult().getFieldErrors()) {
@@ -59,7 +62,7 @@ public class GlobalExceptionHandler {
             ));
         }
         pd.setProperty("errors", errors);
-        return new ResponseEntity<>(pd, HttpStatus.BAD_REQUEST);
+        return new ResponseEntity<>(pd, HttpStatus.UNPROCESSABLE_ENTITY);
     }
 
     @ExceptionHandler(org.springframework.orm.ObjectOptimisticLockingFailureException.class)

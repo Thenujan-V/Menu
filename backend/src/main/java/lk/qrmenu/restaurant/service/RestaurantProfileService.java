@@ -55,6 +55,13 @@ public class RestaurantProfileService {
     public RestaurantProfileResponse update(Long restaurantId, Long actorUserId,
                                             RestaurantProfileUpdateRequest req) {
         Restaurant r = load(restaurantId);
+        // SEC-P3-02: client-supplied version must match the current row. If omitted, the
+        // server-side @Version still catches concurrent flushes, but the client forgoes
+        // the ability to detect that its view is stale.
+        if (req.version() != null && !req.version().equals(r.getVersion())) {
+            throw new org.springframework.orm.ObjectOptimisticLockingFailureException(
+                    Restaurant.class, restaurantId);
+        }
         Map<String, Object[]> diff = new LinkedHashMap<>();  // field → [before, after]
 
         if (req.name() != null && !req.name().equals(r.getName())) {

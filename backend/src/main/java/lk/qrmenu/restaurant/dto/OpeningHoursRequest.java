@@ -12,7 +12,7 @@ import java.util.List;
  * Replace-all payload for {@code PUT /api/restaurants/me/opening-hours} (RE-05, AC5).
  */
 public record OpeningHoursRequest(
-        @NotNull @Valid List<DayHours> days
+        @NotNull @Valid List<DayHours> hours
 ) {
     /** A single interval on one weekday. Multiple rows per weekday are allowed. */
     public record DayHours(

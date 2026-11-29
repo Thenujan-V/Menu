@@ -15,8 +15,15 @@ import java.math.BigDecimal;
  *
  * <p>Slug is NOT part of this payload (RE-09 has its own endpoint). Publish/unpublish and
  * image uploads also have dedicated endpoints.
+ *
+ * <p>SEC-P3-02 optimistic-locking round-trip: when {@code version} is supplied the server
+ * compares it with the current {@code @Version} on the restaurant row and rejects stale
+ * payloads with {@code 409 CONCURRENT_UPDATE}. When {@code version} is null the server
+ * still applies Hibernate's server-side {@code @Version} check — the client just forgoes
+ * the chance to detect its own staleness.
  */
 public record RestaurantProfileUpdateRequest(
+        Long version,
         @Size(max = 160) String name,
         String description,
         @Size(max = 500) String address,
