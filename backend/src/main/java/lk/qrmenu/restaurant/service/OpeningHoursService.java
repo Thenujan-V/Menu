@@ -142,6 +142,7 @@ public class OpeningHoursService {
             boolean anyClosed = rows.stream().anyMatch(r -> r.closed);
             if (anyClosed && rows.size() > 1) {
                 throw new InvalidOpeningHoursException(
+                        lk.qrmenu.shared.exception.ErrorCode.OPENING_HOURS_CLOSED_DAY_HAS_RANGES,
                         "closed=true must be the only entry for day " + e.getKey());
             }
             if (anyClosed) continue;

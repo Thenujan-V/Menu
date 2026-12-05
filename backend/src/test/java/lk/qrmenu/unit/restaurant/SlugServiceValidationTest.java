@@ -23,7 +23,7 @@ class SlugServiceValidationTest {
         assertThat(svc.normaliseAndValidate("  my-spot  ")).isEqualTo("my-spot");
         assertThatThrownBy(() -> svc.normaliseAndValidate("My-Spot"))
                 .isInstanceOf(AppException.class)
-                .hasFieldOrPropertyWithValue("code", ErrorCode.VALIDATION_FAILED);
+                .hasFieldOrPropertyWithValue("code", ErrorCode.SLUG_INVALID);
     }
 
     @Test
@@ -37,14 +37,14 @@ class SlugServiceValidationTest {
     void RE09_rejectsTooShortSlug() {
         assertThatThrownBy(() -> svc.normaliseAndValidate("ab"))
                 .isInstanceOf(AppException.class)
-                .hasFieldOrPropertyWithValue("code", ErrorCode.VALIDATION_FAILED);
+                .hasFieldOrPropertyWithValue("code", ErrorCode.SLUG_INVALID);
     }
 
     @Test
     void RE09_rejectsTooLongSlug() {
         assertThatThrownBy(() -> svc.normaliseAndValidate("a".repeat(61)))
                 .isInstanceOf(AppException.class)
-                .hasFieldOrPropertyWithValue("code", ErrorCode.VALIDATION_FAILED);
+                .hasFieldOrPropertyWithValue("code", ErrorCode.SLUG_INVALID);
     }
 
     @Test

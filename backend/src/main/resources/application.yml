@@ -42,6 +42,13 @@ spring:
   jackson:
     default-property-inclusion: non_null
 
+  # SEC-P3-01: cap servlet-level multipart body BEFORE it's materialised, so a 500 MB upload
+  # cannot be read fully into memory just to be rejected downstream by ImageValidator.
+  servlet:
+    multipart:
+      max-file-size: 5MB
+      max-request-size: 6MB
+
   security:
     oauth2:
       resourceserver:

@@ -31,4 +31,12 @@ public final class ErrorCode {
     public static final String LAST_OWNER              = "LAST_OWNER";
     public static final String ROLE_ESCALATION         = "ROLE_ESCALATION";
     public static final String CUSTOMER_TOKEN_ON_STAFF = "CUSTOMER_TOKEN_ON_STAFF";
+
+    // Phase 3: restaurant profile, slug, opening hours, publish
+    public static final String SLUG_INVALID             = "SLUG_INVALID";
+    public static final String SLUG_IN_USE              = "SLUG_IN_USE";
+    public static final String SLUG_RESERVED            = "SLUG_RESERVED";
+    public static final String OPENING_HOURS_INVALID    = "OPENING_HOURS_INVALID";
+    public static final String OPENING_HOURS_CLOSED_DAY_HAS_RANGES = "OPENING_HOURS_CLOSED_DAY_HAS_RANGES";
+    public static final String PUBLISH_REQUIREMENTS_NOT_MET = "PUBLISH_REQUIREMENTS_NOT_MET";
 }

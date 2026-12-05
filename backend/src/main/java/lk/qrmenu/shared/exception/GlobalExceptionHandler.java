@@ -74,6 +74,27 @@ public class GlobalExceptionHandler {
         return new ResponseEntity<>(pd, HttpStatus.CONFLICT);
     }
 
+    /** Uploads over the servlet-level cap (application.yml spring.servlet.multipart.max-file-size).
+     *  Spring surfaces this as 413 by default; feature spec AC2 says 422 with IMAGE_TOO_LARGE. */
+    @ExceptionHandler(org.springframework.web.multipart.MaxUploadSizeExceededException.class)
+    public ResponseEntity<ProblemDetail> handleUploadTooLarge(
+            org.springframework.web.multipart.MaxUploadSizeExceededException ex, HttpServletRequest req) {
+        ProblemDetail pd = problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.IMAGE_TOO_LARGE,
+                "Uploaded file exceeds the 5 MB limit", req);
+        log.info("upload-too-large path={} limit={}", req.getRequestURI(), ex.getMaxUploadSize());
+        return new ResponseEntity<>(pd, HttpStatus.UNPROCESSABLE_ENTITY);
+    }
+
+    /** Wrong Content-Type on upload. Spring surfaces 415; feature spec AC2 says 422 so clients
+     *  can rely on a single rejection code for "this upload was unprocessable". */
+    @ExceptionHandler(org.springframework.web.HttpMediaTypeNotSupportedException.class)
+    public ResponseEntity<ProblemDetail> handleUnsupportedMediaType(
+            org.springframework.web.HttpMediaTypeNotSupportedException ex, HttpServletRequest req) {
+        ProblemDetail pd = problem(HttpStatus.UNPROCESSABLE_ENTITY, ErrorCode.IMAGE_FORMAT_UNSUPPORTED,
+                "Unsupported upload content type: " + ex.getContentType(), req);
+        return new ResponseEntity<>(pd, HttpStatus.UNPROCESSABLE_ENTITY);
+    }
+
     @ExceptionHandler(Exception.class)
     public ResponseEntity<ProblemDetail> handleAny(Exception ex, HttpServletRequest req) {
         log.error("unhandled exception path={}", req.getRequestURI(), ex);

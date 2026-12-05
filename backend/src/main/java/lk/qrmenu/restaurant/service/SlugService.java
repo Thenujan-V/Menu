@@ -11,14 +11,18 @@ import lk.qrmenu.shared.exception.ErrorCode;
 import lk.qrmenu.shared.model.Restaurant;
 import lk.qrmenu.shared.model.RestaurantSlugHistory;
 import lk.qrmenu.shared.service.AuditService;
+import lk.qrmenu.shared.tenancy.TenantContext;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import tools.jackson.databind.ObjectMapper;
 
+import java.util.LinkedHashMap;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.regex.Pattern;
 
@@ -35,6 +39,8 @@ public class SlugService {
 
     private static final Logger log = LoggerFactory.getLogger(SlugService.class);
     public static final Pattern SLUG_PATTERN = Pattern.compile("^[a-z0-9-]{3,60}$");
+
+    private static final ObjectMapper AUDIT_MAPPER = new ObjectMapper();
 
     private final RestaurantRepository restaurantRepository;
     private final RestaurantSlugHistoryRepository historyRepository;
@@ -57,14 +63,14 @@ public class SlugService {
      */
     public String normaliseAndValidate(String raw) {
         if (raw == null) {
-            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.UNPROCESSABLE_ENTITY,
+            throw new AppException(ErrorCode.SLUG_INVALID, HttpStatus.UNPROCESSABLE_ENTITY,
                     "slug required");
         }
         // Trim only. Do NOT silently lowercase — spec says "lowercase [a-z0-9-]{3,60}",
         // so uppercase input is a client-side bug and must surface as 422, not be papered over.
         String n = raw.trim();
         if (!SLUG_PATTERN.matcher(n).matches()) {
-            throw new AppException(ErrorCode.VALIDATION_FAILED, HttpStatus.UNPROCESSABLE_ENTITY,
+            throw new AppException(ErrorCode.SLUG_INVALID, HttpStatus.UNPROCESSABLE_ENTITY,
                     "slug must match " + SLUG_PATTERN.pattern());
         }
         if (reservedSlugs.isReserved(n)) {
@@ -118,9 +124,14 @@ public class SlugService {
             throw new SlugInUseException(newSlug);
         }
 
+        // SEC-P3-03: use Jackson to serialise the audit payload so values containing quotes,
+        // backslashes, or control chars can't break downstream JSON parsers or forge log lines.
+        Map<String, String> payload = new LinkedHashMap<>();
+        payload.put("from", oldSlug);
+        payload.put("to", newSlug);
         auditService.record(restaurantId, actorUserId, "STAFF",
                 "RESTAURANT_SLUG_CHANGED", "RESTAURANT", restaurantId,
-                "{\"from\":\"" + oldSlug + "\",\"to\":\"" + newSlug + "\"}");
+                AUDIT_MAPPER.writeValueAsString(payload));
 
         log.info("slug-changed restaurantId={} from={} to={}", restaurantId, oldSlug, newSlug);
         return new SlugChangeResponse(newSlug, oldSlug);
@@ -136,10 +147,22 @@ public class SlugService {
         if (rawSlug == null || rawSlug.isBlank()) return Optional.empty();
         String s = rawSlug.trim().toLowerCase(Locale.ROOT);
 
-        Optional<Restaurant> current = restaurantRepository.findBySlug(s);
-        if (current.isPresent()) return current;
+        // SEC-P3-04: this is a cross-tenant lookup by design (platform-wide slug uniqueness).
+        // Run it under the PLATFORM sentinel so Hibernate's @TenantId filter is a no-op even
+        // if a future refactor swaps the native query for JPQL/derived queries, and to make
+        // the cross-tenant intent explicit in the audit trail.
+        Long previousTenant = TenantContext.get();
+        TenantContext.set(TenantContext.PLATFORM);
+        try {
+            Optional<Restaurant> current = restaurantRepository.findBySlug(s);
+            if (current.isPresent()) return current;
 
-        return historyRepository.findBySlugAnyTenant(s)
-                .flatMap(h -> restaurantRepository.findById(h.getRestaurantId()));
+            return historyRepository.findBySlugAnyTenant(s)
+                    .flatMap(h -> restaurantRepository.findById(h.getRestaurantId()));
+        } finally {
+            if (previousTenant == null) TenantContext.clear();
+            else TenantContext.set(previousTenant);
+        }
     }
+
 }
